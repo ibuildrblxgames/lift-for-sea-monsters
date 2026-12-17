@@ -1,5 +1,9 @@
 # Lift For Sea Monsters (Roblox)
 
+## Tidebound development build
+
+The game in [place/LiftForSeaMonsters.rbxl](place/LiftForSeaMonsters.rbxl) now includes Bait Run and Fusion Lab. [Implementation notes and playtest checklist](kits/Tidebound/README.md) cover controls, saved data, art, audio, build commands and feature switches. The active Lua sources and indexes below correspond to this place. The original export is preserved in the parent commit.
+
 Every script and the whole instance tree of the Roblox experience **Lift For Sea Monsters**,
 exported from Roblox Studio on 2026-12-17, plus a guide to finding your way around it.
 

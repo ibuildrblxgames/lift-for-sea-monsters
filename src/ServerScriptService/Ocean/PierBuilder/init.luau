@@ -3688,6 +3688,11 @@ function API.setExhibit(slotIndex, speciesId, variant)
 	end
 	exhibit:SetAttribute("SizeName", sizeName)
 	exhibit:SetAttribute("Mutation", mutation)
+	-- Evolution belongs to the individual specimen. Replicate just its public rank.
+	local rank = type(variant) == "table" and variant.evolution
+	if type(rank) == "number" and rank >= 1 and rank <= 4 and rank % 1 == 0 then
+		exhibit:SetAttribute("Evolution", rank)
+	end
 	-- (phase 22) its name (the arrival's name pop), its uid and whether it is the featured animal
 	exhibit:SetAttribute("Name", tostring(record.name or speciesId))
 	local uid = type(variant) == "table" and variant.uid or nil

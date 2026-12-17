@@ -73,6 +73,23 @@ do
 	end
 end
 
+-- Presentation only. A failed or delayed effects module cannot block swimming.
+local art, motion
+task.defer(function()
+	local rig = script.Parent:FindFirstChild("CameraRig")
+	if rig then
+		local ok, value = pcall(require, rig)
+		if ok and type(value) == "table" then motion = value end
+	end
+	local package = ReplicatedStorage:WaitForChild("Tidebound", 20)
+	local shared = package and package:WaitForChild("Shared", 10)
+	local mod = shared and shared:WaitForChild("Art", 10)
+	if mod then
+		local ok, value = pcall(require, mod)
+		if ok and type(value) == "table" and type(value.aura) == "function" then art = value end
+	end
+end)
+
 local L = Config.layout -- lot 1's numbers; world(k, p) moves a point to lot k
 
 local TankSwim = {}
@@ -234,6 +251,74 @@ local function lapPoint(rec, a)
 	)
 end
 
+-- FishFactory moves individual parts, and jointed rigs have their own pose cache.
+-- Keep the effects in a local sibling model so its geometry never alters either
+-- that cache or the tank's habitat scale. The aura art faces -X and residents -Z.
+local ALIGN = CFrame.Angles(0, -math.pi / 2, 0)
+local function releaseAura(rec)
+	local fx = rec and rec.fx
+	if not fx then return end
+	rec.fx = nil
+	if fx.stop then pcall(fx.stop) end
+	fx.model:Destroy()
+end
+
+local function mountAura(rec, reduced)
+	local model = Instance.new("Model")
+	model.Name = "EvolutionFX"
+	local root = Instance.new("Part")
+	root.Name = "Frame"
+	root.Anchored, root.Transparency, root.CastShadow = true, 1, false
+	root.CanCollide, root.CanTouch, root.CanQuery = false, false, false
+	local e = rec.extent
+	local longest = math.max(e.X, e.Y, e.Z, 0.1)
+	-- Compact the decoration on enormous fish and leave glass clearance.
+	local room = rec.hi and rec.lo and rec.hi - rec.lo
+	local limit = room and math.min(room.Y * 0.52, room.X * 0.48, room.Z * 0.48) or longest
+	local scale = math.min(1, limit / longest)
+	root.Size = Vector3.new(e.Z, e.Y, e.X) * scale
+	root.CFrame = rec.fish.PrimaryPart.CFrame * ALIGN
+	root.Parent = model
+	model.PrimaryPart = root
+	local ok, stop, draw = pcall(art.aura, model, rec.evolution, reduced, true)
+	if not ok or type(stop) ~= "function" then
+		model:Destroy()
+		rec.fxFailed = true
+		warn("[TankSwim] evolution effect unavailable", stop)
+		return
+	end
+	local reach = longest * scale
+	local high = root.Size.Y * 0.5
+	if rec.evolution == 2 then high = 0.58 * reach
+	elseif rec.evolution == 3 then high = high * 0.88 + 0.55 * reach
+	elseif rec.evolution == 4 then high += 0.33 * reach
+	else high += 0.16 * reach end
+	rec.fx = { model = model, root = root, stop = stop, draw = draw,
+		high = math.min(high + 0.08 * reach, room and room.Y * 0.49 or math.huge),
+		reduced = reduced, last = -math.huge }
+	model.Parent = rec.exhibit
+end
+
+local function poseAura(rec, cf, now)
+	local fx = rec.fx
+	if not fx or not fx.model.Parent or not fx.root.Parent then return end
+	if now - fx.last < 1 / 30 then return end
+	fx.last = now
+	local frame = cf * ALIGN
+	if rec.hi and rec.lo then
+		local y = frame.Position.Y
+		local limit = math.clamp(y, rec.lo.Y + fx.high, rec.hi.Y - fx.high)
+		frame += Vector3.new(0, limit - y, 0)
+	end
+	if fx.draw then
+		fx.root.CFrame = frame
+		fx.draw(fx.reduced and 0 or now + rec.seed)
+	else
+		-- Compatibility with the original kit's self-animated aura.
+		fx.model:PivotTo(frame)
+	end
+end
+
 local function newRecord(k, slot, fish, old)
 	local len = 2
 	if type(FishFactory.lengthOf) == "function" then
@@ -363,6 +448,9 @@ local startArrival
 
 local function scanLot(k)
 	local folder = exhibitsFolder(k)
+	local camera = Workspace.CurrentCamera
+	local eye = (state.test and state.test.eye) or (camera and camera.CFrame.Position)
+	local reduced = motion and motion.reducedMotion == true or false
 	local ls = lotState(k)
 	local fishOf = ls.fish
 	local seen = {}
@@ -374,8 +462,12 @@ local function scanLot(k)
 			if fish and fish:IsA("Model") and fish.PrimaryPart then
 				seen[slot] = true
 				local rec = fishOf[slot]
-				if not rec or rec.fish ~= fish then
+				local evolution = tonumber(exhibit:GetAttribute("Evolution")) or 0
+				if evolution % 1 ~= 0 or evolution < 0 or evolution > 4 then evolution = 0 end
+				if not rec or rec.fish ~= fish or rec.evolution ~= evolution then
+					releaseAura(rec)
 					rec = newRecord(k, slot, fish, rec)
+					rec.evolution = evolution
 					fishOf[slot] = rec
 					changed = true
 				else
@@ -385,6 +477,14 @@ local function scanLot(k)
 						rec.featured = featured
 						changed = true
 					end
+				end
+				if evolution > 0 and art and not rec.fxFailed then
+					-- Distance hysteresis avoids repeatedly rebuilding one fish at the boundary.
+					local near = not eye or (eye - rec.pos).Magnitude <= (rec.fx and 140 or 116)
+					if rec.fx and (not near or not rec.fx.model.Parent or rec.fx.reduced ~= reduced) then
+						releaseAura(rec)
+					end
+					if near and not rec.fx then mountAura(rec, reduced) end
 				end
 				-- (phase 22) a new copy just landed in this slot: its arrival (once per exhibit; the stamp
 				-- may reach us a moment after the creature: a young one is looked at again soon)
@@ -407,6 +507,7 @@ local function scanLot(k)
 	end
 	for slot in pairs(fishOf) do
 		if not seen[slot] then
+			releaseAura(fishOf[slot])
 			fishOf[slot] = nil
 			changed = true
 		end
@@ -511,6 +612,7 @@ local function lifeLot(k, ls, dt, now)
 			opts.mode = "aquarium"
 			opts.dressScale = rec.dressScale or 1
 			FishFactory.pose(fish, cf, now + slot, opts)
+			if rec.fx then poseAura(rec, cf, now) end
 		end
 	end
 	return true
@@ -596,6 +698,7 @@ stepLot = function(k, ls, dt, now)
 			opts.mode = "aquarium" -- (phase 20) a rig's CreatureMotion mode (the 72 ignore it)
 			opts.dressScale = rec.dressScale or 1
 			FishFactory.pose(fish, cf, now + slot, opts)
+			if rec.fx then poseAura(rec, cf, now) end
 		end
 	end
 end
@@ -764,6 +867,7 @@ function TankSwim.stop()
 		RunService:UnbindFromRenderStep(BIND_NAME)
 	end)
 	for _, ls in pairs(state.lots) do
+		for _, rec in pairs(ls.fish) do releaseAura(rec) end
 		if ls.added then
 			ls.added:Disconnect()
 		end
@@ -788,7 +892,7 @@ end
 function TankSwim.info(slot)
 	local rec = myFish()[tonumber(slot) or 0]
 	if rec and rec.fish.Parent then
-		return { size = rec.sizeName or "Standard", mutation = rec.mutation or "Natural", length = rec.len }
+		return { size = rec.sizeName or "Standard", mutation = rec.mutation or "Natural", evolution = rec.evolution, length = rec.len }
 	end
 	return nil
 end
@@ -823,6 +927,7 @@ TankSwim._stepPops = stepPops
 function TankSwim._test(seam)
 	state.test = seam
 	for _, ls in pairs(state.lots) do
+		for _, rec in pairs(ls.fish) do releaseAura(rec) end
 		if ls.added then
 			ls.added:Disconnect()
 		end

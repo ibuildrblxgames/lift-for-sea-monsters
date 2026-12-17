@@ -383,7 +383,7 @@ local function foodRow(id)
 end
 local shopSeenOpenAt = 0
 local function shopOpen()
-	if baitOpen() or tankOpen() then
+	if S.tideModal or baitOpen() or tankOpen() then
 		shopSeenOpenAt = os.clock() -- the B that closes the Bait Shop must not open the Lucky Shop
 		return true
 	end
@@ -998,6 +998,7 @@ end
 -- hard stop of everything presentational. A committed reward survives: the server keeps
 -- the pending catch and we reconcile it from the next snapshot.
 local function cancelAll(reason)
+	if S.tide then safe("tide.cancel", S.tide.cancel, S.tide) end
 	local wasCharging = S.mode == "Charging"
 	trace("cancelAll", reason, "mode", S.mode)
 	S.runId = S.runId + 1
@@ -1125,6 +1126,20 @@ local function firstEmptySlot()
 	return nil
 end
 
+-- This hint only advertises a plausible combination. Eligibility and the quote
+-- are still checked on the server at the station, including any new locks.
+local function carryMatch(result)
+	if not S.tide or not S.snapshot or not S.snapshot.slots or firstEmptySlot() then return false end
+	local count = 0
+	for _, fish in ipairs(S.snapshot.slots) do
+		if fish and fish.speciesId == result.speciesId and fish.tier == result.tier
+			and (fish.evolution or 0) == 0 and not fish.pinned and not fish.featured then
+			count += 1
+		end
+	end
+	return count >= 2
+end
+
 local function carryStrip(result, seconds)
 	return {
 		name = result.name,
@@ -1193,7 +1208,8 @@ local function beginCarry(resume)
 	hudCall("setCarrying", carryStrip(result, left))
 	padCall("setShown", "tank", true)
 	if not resume then
-		safe("hud.toast", HUD.toast, "Walk it to your aquarium!")
+		safe("hud.toast", HUD.toast, carryMatch(result)
+			and "Walk to the Fusion Lab on the plaza to merge this catch!" or "Walk it to your aquarium!")
 		Sfx.play("click")
 	end
 	return true
@@ -1202,6 +1218,7 @@ end
 -- pour the carried catch into a tank slot. choice "Dock" | "Replace"; nil = the server already
 -- docked it there (the carry deadline), so only the pour is left to show.
 local function carryDock(slotIndex, choice)
+	if S.tideModal and choice then return end
 	local carry = S.carry
 	local result = carry and carry.result
 	slotIndex = tonumber(slotIndex)
@@ -1257,6 +1274,7 @@ end
 
 -- let the carried catch go. sent = the server already released it.
 local function carryRelease(sent)
+	if S.tideModal and not sent then return end
 	local carry = S.carry
 	local result = carry and carry.result
 	if S.mode ~= "Carry" or not result or carry.busy then
@@ -1274,6 +1292,7 @@ end
 
 -- the carrier stepped onto the aquarium pad (or pressed Dock now)
 local function carryArrive()
+	if S.tideModal then return end
 	local carry = S.carry
 	if S.mode ~= "Carry" or not carry or carry.busy then
 		return
@@ -1653,6 +1672,15 @@ local function runShow(myRun, seq, heldMs, perfectGuess, chargeAlpha)
 	end
 	S.cube = cube
 	S.activeResult = result
+	-- Only the committed Result may invite a run. Keep this show and its original
+	-- cube alive until the bonus closes. No second Begin, roll or reveal.
+	local function bonusEncounter()
+		if S.tide and result.baitRun and not autoRun and not boostedRun and not result.gift then
+			local ok = safe("tide.encounter", S.tide.encounter, S.tide, result, alive)
+			if not ok then safe("tide.cancel", S.tide.cancel, S.tide) end
+		end
+		return alive()
+	end
 	local revealShown = false
 	if reveal and not reveal.done then
 		-- THE CATCH REVEAL. The cube is ready and waits under the dock; the shot plays the encounter.
@@ -1672,6 +1700,7 @@ local function runShow(myRun, seq, heldMs, perfectGuess, chargeAlpha)
 			return
 		end
 		reveal.landed = true
+		if not bonusEncounter() then return end
 		if revealConfirm(reveal, result) then
 			pcall(function()
 				revealBridge:Landed(reveal.id) -- confirmed + landed: the coordinator starts the shot
@@ -1711,6 +1740,7 @@ local function runShow(myRun, seq, heldMs, perfectGuess, chargeAlpha)
 			safe("hud.wipe", HUD.wipe, 0.3)
 		end
 	else
+		if not bonusEncounter() then return end
 		-- the wipe below covers the cut from the depth view back to the dock
 		task.delay(0.14, stopUnderwater)
 		safe("hud.wipe", HUD.wipe, 0.3)
@@ -1811,6 +1841,9 @@ local function runShow(myRun, seq, heldMs, perfectGuess, chargeAlpha)
 
 	S.mode = "Decision"
 	safe("hud.decisionShow", HUD.decisionShow, result, S.snapshot)
+	if not S.auto and carryMatch(result) then
+		safe("hud.toast", HUD.toast, "Tank full? Choose Carry to fuse this catch at the Fusion Lab!")
+	end
 
 	-- AUTO lift decides by itself: dock into a free slot, else swap out the weakest unpinned
 	-- creature when the new one earns more, else release
@@ -1986,7 +2019,7 @@ end)
 ----------------------------------------------------------------------------------------
 local function canTrain()
 	local snap = S.snapshot
-	return S.mode == "Idle"
+	return not S.tideModal and S.mode == "Idle"
 		and snap ~= nil
 		and snap.firstDockDone == true
 		and snap.state == "Idle"
@@ -2108,6 +2141,7 @@ HUD.callbacks.trainBegan = function()
 end
 HUD.callbacks.trainEnded = function() end
 HUD.callbacks.decision = function(choice, slotIndex)
+	if S.tideModal then return end
 	if S.mode == "Carry" then
 		-- the carrying strip and the tank screen
 		if choice == "Dock" then
@@ -2161,6 +2195,7 @@ HUD.callbacks.setReducedMotion = function(on)
 		safe("carry.setReducedMotion", CarryView.setReducedMotion, on == true)
 	end
 	CameraRig.reducedMotion = on == true
+	if S.tide then safe("tide.motion", S.tide.ui.setReducedMotion, S.tide.ui, on == true) end
 	shopCall("setReducedMotion", on == true)
 end
 HUD.callbacks.preview = function(action, value, extra)
@@ -2219,6 +2254,7 @@ if shopReady then
 		end
 	end
 	HUD.callbacks.openShop = function(tab)
+		if S.tideModal then return end
 		if S.mode == "Idle" or S.mode == "Training" then
 			shopCall("open", type(tab) == "string" and tab or nil)
 		end
@@ -2231,7 +2267,7 @@ end
 -- does not exist any more. One tap buys and equips in there; the labelled Details button is the
 -- only way into the odds view. While the server's Market remote is missing the shop stays closed.
 local function openBait(_tab)
-	if not baitReady or S.mode ~= "Idle" then
+	if S.tideModal or not baitReady or S.mode ~= "Idle" then
 		return
 	end
 	if HUD.isPanelOpen and HUD.isPanelOpen() and HUD.closePanel then
@@ -2271,6 +2307,7 @@ if tankReady then
 		end,
 	})
 	HUD.callbacks.openTank = function(mode)
+		if S.tideModal then return end
 		if S.mode == "Idle" or S.mode == "Decision" or S.mode == "Carry" then
 			shopCall("close")
 			baitCall("close")
@@ -2335,6 +2372,7 @@ end
 -- the station. A manual hold (the HUD reports it through setAuto(false)) turns it off.
 local autoLoop = false
 HUD.callbacks.setAuto = function(on)
+	if S.tideModal and on == true then return end
 	if on == true then
 		-- AUTO lift belongs to the Auto Lift pass (the server says who owns it)
 		local passes = S.snapshot and S.snapshot.passes
@@ -2469,7 +2507,7 @@ local MOVE_KEYS = {
 }
 
 UserInputService.InputBegan:Connect(function(input, processed)
-	if typing() then
+	if S.tideModal or typing() then
 		return
 	end
 	if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
@@ -2613,6 +2651,13 @@ remote.Snapshot.OnClientEvent:Connect(function(snap)
 	elseif S.mode == "Decision" and not S.recovering and not snap.pending and S.activeResult then
 		-- the server resolved it for us (timeout): put everything away
 		cancelAll("quiet")
+	elseif S.mode == "Carry" and not snap.pending and S.tideModal then
+		-- A confirmed carry fusion can replicate before the RPC returns. Clear
+		-- the held cube only, leaving the lab and its reveal uninterrupted.
+		S.lastDecision = nil
+		carryCleanup()
+		hideShowWidgets()
+		setIdle()
 	elseif S.mode == "Carry" and not snap.pending then
 		-- settled by the server while carried and no notice claimed it: put everything away
 		local carry = S.carry
@@ -2708,7 +2753,7 @@ remote.Notice.OnClientEvent:Connect(function(kind, data)
 			-- the server is still inside the minimum cycle: ask again when it opens
 			last.tries = last.tries + 1
 			task.delay(math.clamp(tonumber(data.retryIn) or 0.3, 0.05, 6) + 0.05, function()
-				if S.lastDecision == last then
+				if S.lastDecision == last and not S.tideModal then
 					fire("Decision", last.catchId, last.choice, last.slotIndex)
 				end
 			end)
@@ -2745,6 +2790,7 @@ end)
 -- character lifecycle: always give everything back
 ----------------------------------------------------------------------------------------
 local function onCharacter(char)
+	if S.tide then safe("tide.cancel", S.tide.cancel, S.tide) end
 	if S.mode == "Carry" then
 		-- the carried cube waits and returns to the new character's hands by itself
 		safe("dock.cancel", DockShow.cancel)
@@ -2757,6 +2803,7 @@ local function onCharacter(char)
 	local hum = char:WaitForChild("Humanoid", 10)
 	if hum then
 		hum.Died:Connect(function()
+			if S.tide then safe("tide.cancel", S.tide.cancel, S.tide) end
 			if S.mode ~= "Idle" and S.mode ~= "Carry" then
 				cancelAll("died")
 			end
@@ -2769,6 +2816,50 @@ player.CharacterAdded:Connect(onCharacter)
 if player.Character then
 	task.spawn(onCharacter, player.Character)
 end
+
+----------------------------------------------------------------------------------------
+-- Tidebound is optional. Load in parallel so an old server or a missing asset
+-- never delays the first Snapshot or interferes with a player's existing lift.
+task.spawn(function()
+	local module = optional(script.Parent, "TideboundClient", 5)
+	if not module then return end
+	local stopping = false
+	local hidden
+	script.Destroying:Connect(function()
+		stopping = true
+		if S.tide then S.tide:destroy() S.tide = nil end
+	end)
+	local ok, client = pcall(module.new, {
+		playerGui = playerGui, money = money,
+		canOpen = function(atLab)
+			local snap = S.snapshot
+			if not snap or not snap.firstDockDone then return false end
+			local idle = S.mode == "Idle" and snap.state == "Idle" and not snap.pending
+			local carrying = atLab and S.mode == "Carry" and S.carry and not S.carry.busy
+				and snap.pending and snap.pending.carrying and snap.pending.catchId == S.carry.result.catchId
+				and snap.slots and not firstEmptySlot()
+			return not stopping and (idle or carrying) and not S.training and not S.gymActive
+				and isAlive() and not typing() and not shopOpen() and not recordsOpen()
+				and not gymOpenNow and not (HUD.isPanelOpen and HUD.isPanelOpen())
+		end,
+		onModal = function(active)
+			S.tideModal = active
+			if active then
+				local hud = playerGui:FindFirstChild("OceanHUD")
+				if hud and hud.Enabled then hidden = hud hud.Enabled = false end
+			elseif hidden then
+				if hidden.Parent then hidden.Enabled = true end
+				hidden = nil
+			end
+		end,
+	})
+	if not ok then warn("[Ocean] Tidebound unavailable:", client) return end
+	if stopping then
+		if client then client:destroy() end
+		return
+	end
+	S.tide = client
+end)
 
 ----------------------------------------------------------------------------------------
 -- ambient loops: proximity prompts, exhibit animation, coin ticks
@@ -2785,6 +2876,9 @@ end
 task.spawn(function()
 	while true do
 		local snap = S.snapshot
+		if S.tide and not S.tide.hasChecked and snap and snap.firstDockDone then
+			safe("tide.pending", S.tide.checkOnce, S.tide)
+		end
 		shopOpen() -- keeps shopSeenOpenAt fresh for the B key
 		if recordsReady then
 			-- (phase 22) the Records button: Idle only, never over another screen
@@ -2792,7 +2886,7 @@ task.spawn(function()
 		end
 		if S.mode == "Idle" and snap then
 			local near = nearStation()
-			local ready = near and not snap.pending and snap.state == "Idle"
+			local ready = not S.tideModal and near and not snap.pending and snap.state == "Idle"
 			safe("hud.setLiftEnabled", HUD.setLiftEnabled, ready)
 			liftContext(ready and not (HUD.isPanelOpen and HUD.isPanelOpen()) and not recordsOpen())
 			if near then

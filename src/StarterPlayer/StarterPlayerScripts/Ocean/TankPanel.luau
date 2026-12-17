@@ -52,6 +52,11 @@ local SOUND = { open = 138505444069083, click = 89600128628705, close = 81077286
 -- cells of the fx/bits sheet (512 x 512): { x, y, w, h }
 local BITS = { star = { 0, 0, 128, 128 }, bubble = { 128, 0, 128, 128 }, glow = { 256, 0, 128, 128 }, arrow = { 384, 0, 128, 128 } }
 
+-- A specimen's evolution is independent of its rolled rarity and mutation.
+local EVOLUTION = {
+	{ "Shiny", "75ffe1" }, { "Radiant", "ffc94a" },
+	{ "Ascended", "cf8aff" }, { "Divine", "ff8d9a" },
+}
 local TIER_NAMES = { "Common", "Uncommon", "Rare", "Epic", "Legendary", "Secret" }
 local TINT_HEX = { "e0faff", "84ff64", "5df3ff", "ec90ff", "fff04d", "ff79bd" }
 -- candy card fills by tier (top, middle, bottom)
@@ -371,7 +376,9 @@ local function rowInfo(i)
 	end
 	local rec = species(s.speciesId)
 	local tier = tierOf(s.tier, s.tierName, rec)
+	local evolution = EVOLUTION[s.evolution] and s.evolution or 0
 	return {
+		evolution = evolution,
 		slot = i, uid = s.uid, speciesId = s.speciesId, name = tostring(s.name or (rec and rec.name) or words(s.speciesId)),
 		tier = tier, tierName = TIER_NAMES[tier], size = SIZE_TAG[s.size] and s.size or nil, mutation = MUT_TAG[s.mutation] and s.mutation or nil,
 		rate = digits(s.rate), sell = digits(s.sell), pinned = s.pinned == true,
@@ -504,6 +511,10 @@ end
 -- "Epic  •  GIANT  •  GILDED  •  +$9/s" (rich)
 local function kindLine(info, withRate)
 	local parts = { col(TINT_HEX[info.tier], info.tierName) }
+	local rank = EVOLUTION[info.evolution]
+	if rank then
+		parts[#parts + 1] = col(rank[2], rank[1] .. " ×" .. (2 ^ info.evolution))
+	end
 	local sz, mt = SIZE_TAG[info.size or ""], MUT_TAG[info.mutation or ""]
 	if sz then
 		parts[#parts + 1] = col(sz[2], sz[1])
@@ -1639,6 +1650,12 @@ function V.card(parent, i, x, y, w, h)
 	local noY = 12 + pw + 6
 	local noFits = noY + 32 * f <= 14 + d
 	local noPill = U.pill(body, 12, noFits and noY or 12, 56 * f, 32 * f, "#" .. i, 20 * f, { name = "No", z = 6, b = 2.5, ring = "9cc4ff" })
+	-- Match the slot badge's baseline below the pin. Narrow / short layouts
+	-- put the rank in the existing scaled text row so no controls overlap.
+	local rankWidth = math.min(165 * f, w - 56 * f - 38)
+	local rankPill, rankLabel, rankRing = U.pill(body, w - 12 - rankWidth, noY, rankWidth, 32 * f, "", 19 * f,
+		{ name = "Evolution", z = 6, b = 2.5 })
+	rankPill.Visible = false
 	local star = face(body, { name = "Feature", x = 12, y = 12, w = pw, h = pw, r = 16, b = 4, bg = BG.slate, btn = true, drop = 3, shine = false, z = 6 })
 	txt(star.body, { name = "Icon", t = "⭐", s = floor(pw * 0.4), x = 0, y = pw * 0.07, w = pw, h = pw * 0.52, st = 0, fit = false, z = 4 })
 	local starWord = txt(star.body, { name = "Word", t = "FEATURE", s = floor(pw * 0.17), x = 2, y = pw * 0.58, w = pw - 4, h = pw * 0.3, z = 4 })
@@ -1694,13 +1711,13 @@ function V.card(parent, i, x, y, w, h)
 		local mine = r ~= nil and r.slot == i
 		local waitPin = st.pinWait[i] ~= nil
 		local waitFeat = st.featWait ~= nil and st.featWait.slot == i
-		local sig = (info and table.concat({ tostring(info.uid), tostring(info.speciesId), info.name, tostring(info.rate), tostring(info.sell), tostring(info.pinned), tostring(info.size), tostring(info.mutation), tostring(info.tier), tostring(info.featured) }, "/") or "-")
+		local sig = (info and table.concat({ tostring(info.uid), tostring(info.speciesId), info.name, tostring(info.rate), tostring(info.sell), tostring(info.pinned), tostring(info.size), tostring(info.mutation), tostring(info.tier), tostring(info.featured), tostring(info.evolution) }, "/") or "-")
 			.. "|" .. (pend and "P" or "p") .. (r and ("R" .. (mine and r.kind or "")) or "r") .. (waitPin and "W" or "w") .. (waitFeat and "F" or "f") .. (st.has and "S" or "s") .. tostring(st.gone)
 		if sig == rec.sig and not force then
 			return
 		end
 		rec.sig = sig
-		local key = info and (tostring(info.uid) .. "/" .. tostring(info.speciesId)) or "-"
+		local key = info and (tostring(info.uid) .. "/" .. tostring(info.speciesId) .. "/" .. info.evolution) or "-"
 		local changed = rec.key ~= nil and rec.key ~= key
 		rec.key = key
 		local filled = info ~= nil
@@ -1712,19 +1729,32 @@ function V.card(parent, i, x, y, w, h)
 		pin.f.Visible = filled
 		star.f.Visible = filled
 		noPill.Visible = noFits or not filled
+		local rank = info and EVOLUTION[info.evolution]
+		rankPill.Visible = noFits and rank ~= nil
 		studs.ImageTransparency = filled and 0.55 or 0.8
 		if info then
 			local tint = TINT[info.tier]
 			fill.Color = cseq(TIER_BG[info.tier])
-			ringLine.Color = WHITE
-			ringLine.Transparency = 0.45
+			ringLine.Color = rank and H(rank[2]) or WHITE
+			ringLine.Transparency = rank and 0.07 or 0.45
 			local id = imageOf("creature/" .. tostring(info.speciesId))
 			pic.Image = id
 			outerOf(what).Visible = id == "" and not portrait(pic, info.speciesId)
 			glow.ImageColor3 = WHITE:Lerp(tint, 0.4)
 			setT(name, info.name)
 			name.TextColor3 = WHITE
-			setT(kind, col(WHITE:Lerp(tint, 0.45):ToHex(), info.tierName) .. "  •  " .. col("eaffb0", perSec(info.rate)))
+			local line = col(WHITE:Lerp(tint, 0.45):ToHex(), info.tierName)
+			if rank then
+				local rankText = rank[1] .. " ×" .. (2 ^ info.evolution)
+				if noFits then
+					setT(rankLabel, rankText)
+					rankLabel.TextColor3 = H(rank[2])
+					rankRing.Color = H(rank[2])
+				else
+					line ..= "  •  " .. col(rank[2], rankText)
+				end
+			end
+			setT(kind, line .. "  •  " .. col("eaffb0", perSec(info.rate)))
 			local sz, mt = SIZE_TAG[info.size or ""], MUT_TAG[info.mutation or ""]
 			sizePill.Visible, mutPill.Visible = sz ~= nil, mt ~= nil
 			if sz then
@@ -1949,6 +1979,20 @@ function V.body(board)
 	img(clip, ASSET.rays, K.W / 2 - 12, 330, size, size, { Name = "Rays", AnchorPoint = VC, ImageTransparency = 0.88, ImageColor3 = H("8fd0ff") })
 end
 
+-- A hint only. The server checks all three actual copies when the lab opens.
+local function matchingSet()
+	local sets = {}
+	for i = 1, K.cap do
+		local info = rowInfo(i)
+		if info and info.uid and info.speciesId and not info.pinned and not info.featured and info.evolution < 4 then
+			local key = tostring(info.speciesId) .. "|" .. info.tier .. "|" .. info.evolution
+			sets[key] = (sets[key] or 0) + 1
+			if sets[key] == 3 then return true end
+		end
+	end
+	return false
+end
+
 function V.grid(board)
 	local sf = new("ScrollingFrame", {
 		Name = "Grid", BackgroundTransparency = 1, BorderSizePixel = 0, Position = O(K.inset, K.gridY), Size = O(K.gridW, K.gridH), CanvasSize = O(0, K.canvasH),
@@ -1966,7 +2010,17 @@ function V.grid(board)
 			cards[n] = V.lockedCard(sf, n - K.cap, x, y, w, h)
 		end
 	end
-	txt(sf, { name = "Note", t = "📌 Pinned creatures are never sold or replaced.  ⭐ Your featured creature swims closest to the glass.", s = 22 * K.f, c = H("9fb6e4"), x = 0, y = K.canvasH - K.noteH + 2, w = K.gridW - 14, h = K.noteH - 10, st = 0, font = FONT2, z = 3 })
+	local tip = "📌 Pinned creatures are never sold or replaced.  ⭐ Your featured creature swims closest to the glass."
+	local note = txt(sf, { name = "Note", t = tip, s = 22 * K.f, c = H("9fb6e4"), x = 0, y = K.canvasH - K.noteH + 2, w = K.gridW - 14, h = K.noteH - 10, st = 0, font = FONT2, z = 3 })
+	dyn[#dyn + 1] = function()
+		local ocean = Workspace:FindFirstChild("Ocean")
+		local lab = ocean and ocean:FindFirstChild("FusionLab")
+		local console = lab and lab:FindFirstChild("Console")
+		local prompt = console and console:FindFirstChild("TideboundOpen")
+		local ready = prompt and prompt.Enabled and not st.snap.pending and matchingSet()
+		setT(note, ready and "3 matching fish! Visit the Fusion Lab between Snacks and Surf Shop." or tip)
+		note.TextColor3 = H(ready and "75ffe1" or "9fb6e4")
+	end
 end
 
 function V.build()
@@ -2118,7 +2172,7 @@ end
 -- is the open dialog still about what the snapshot shows? (else: why not)
 function Pop.valid(c)
 	local info = rowInfo(c.slot)
-	if not info or info.uid ~= c.uid then
+	if not info or info.uid ~= c.uid or info.evolution ~= (c.evolution or 0) then
 		return false, "Your tank changed. Look again."
 	end
 	if info.pinned then
@@ -2166,7 +2220,7 @@ function Pop.show(kind, slot)
 	if not ui.root or not Pop.make[kind] or not info then
 		return
 	end
-	st.confirm = { kind = kind, slot = slot, uid = info.uid, catchId = pend and pend.catchId or nil, msg = nil }
+	st.confirm = { kind = kind, slot = slot, uid = info.uid, evolution = info.evolution, catchId = pend and pend.catchId or nil, msg = nil }
 	st.popQuiet = false
 	Pop.draw()
 end
@@ -2394,7 +2448,9 @@ function Pop.make.replace(c)
 	local waiting = r ~= nil and r.kind == "replace" and r.slot == c.slot
 	local p = Pop.begin("Replace this creature?")
 	Pop.pictures(p, { info, pend }, K.short and 112 or (K.tall and 170 or 150))
-	Pop.text(p, "Replace " .. col(WHITE:Lerp(TINT[info.tier], 0.8):ToHex(), info.name) .. " with " .. col(WHITE:Lerp(TINT[pend.tier], 0.8):ToHex(), pend.name) .. "?", K.tall and 34 or 36, nil, { rich = true, sh = true })
+	local rank = EVOLUTION[info.evolution]
+	local original = (rank and (rank[1] .. " ") or "") .. info.name
+	Pop.text(p, "Replace " .. col(WHITE:Lerp(TINT[info.tier], 0.8):ToHex(), original) .. " with " .. col(WHITE:Lerp(TINT[pend.tier], 0.8):ToHex(), pend.name) .. "?", K.tall and 34 or 36, nil, { rich = true, sh = true })
 	if info.sell then
 		Pop.text(p, info.name .. " is sold for " .. col("83ff42", money(info.sell)), 26, H("dfe9ff"), { rich = true })
 	else

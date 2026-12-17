@@ -506,10 +506,14 @@ end
 local COPY_EXTRAS = { "catchSerial", "oddsText", "variantWeight", "variantTotal", "multiplier", "baitId", "feast", "route", "preview", "outOfPool", "gift", "poolSize" }
 local function copyOf(species, record)
 	record = type(record) == "table" and record or {}
+	local rank = record.evolution
+	local paid = record.paid == true or record.paidDerived == true or nil
 	local out = {
 		size = sizeOf(record.size),
 		mutation = mutationOf(record.mutation),
-		paid = record.paid == true or nil, -- caught with a paid-odds item (bait, Feast, a 100x slam): never tradeable / giftable
+		paid = paid, -- preserve the game's original trade/gift restriction after fusion
+		paidDerived = paid,
+		evolution = isInteger(rank) and rank >= 1 and rank <= 4 and rank or nil,
 		yieldPct = yieldOf(record.yieldPct), -- (phase 12) the saved earnings roll of THIS copy: copied, never rolled here
 	}
 	local name = Cash.tierName(record.tierName)
@@ -581,6 +585,7 @@ function Profile.previewCopy(speciesId, extra)
 	local name = Cash.tierName(extra.tier or extra.tierName) or Cash.legacyTier(species.id) or "Common"
 	local out = copyOf(species, {
 		size = extra.size, mutation = extra.mutation, yieldPct = extra.yieldPct,
+		evolution = extra.evolution,
 		depthVersion = 2, mapVersion = Cash.currentMap, tierName = name, catchMeters = Cash.Pools.zones[stage].start, preview = true,
 	})
 	out.uid = extra.uid
@@ -1056,6 +1061,7 @@ function Profile.new(now)
 		LuckyShop = { charges = 0, minis = {}, receipts = {} }, -- the Lucky Shop kit's bucket (+ `last`)
 		cashReceipts = {}, -- [purchaseId] = { key, productId, coins (digit string) }: cash packs already granted
 		serial = 0, -- last boosted-slam serial handed out
+		manualSequence = 0, -- committed ordinary manual catches, independent of numeric tank UIDs
 		pendingCatch = nil, -- { speciesId, serial | nil, baitSerial | nil, boosted, paid, uid + the copy fields of a slot }: caught, not yet docked or released
 		slots = slots, -- [i] = false | { uid, speciesId, name, pinned, tier (1..6) + tierName: the COPY's rarity, size, mutation, paid, yieldPct, catchMeters | nil, and for a copy caught since phase 17: depthVersion = 2, stage, catchSerial, oddsText, variantWeight, variantTotal, multiplier, baitId, feast, route } (uid: handed out per visit, unique in the profile)
 		log = {}, -- [speciesId] = times caught
@@ -2453,6 +2459,7 @@ function Profile.reset(profile, now)
 	if isInteger(profile.serial) and profile.serial > 0 then
 		fresh.serial = profile.serial
 	end
+	fresh.manualSequence = profile.manualSequence or 0
 	local oldBag = bagOf(profile)
 	fresh.bait.slamSerial = isInteger(oldBag.slamSerial) and oldBag.slamSerial or 0
 	fresh.bait.lastPurchase = oldBag.lastPurchase
@@ -2839,13 +2846,49 @@ Profile.migrations = {
 local function savedSpecimen(species, record, where)
 	local ok, fields = Cash.migrate(species.id, where, record)
 	if not ok then
-		error(string.format("saved specimen is malformed (%s, %s: yieldPct %s, catchMeters %s, rarity %s, version %s)", where, tostring(species.id),
-			tostring(reviewValue(record.yieldPct)), tostring(reviewValue(record.catchMeters)), tostring(reviewValue(record.tierName)), tostring(reviewValue(record.depthVersion))), 0)
+		error(string.format("saved specimen is malformed (%s, %s: yieldPct %s, catchMeters %s, rarity %s, version %s, reason %s)", where, tostring(species.id),
+			tostring(reviewValue(record.yieldPct)), tostring(reviewValue(record.catchMeters)), tostring(reviewValue(record.tierName)), tostring(reviewValue(record.depthVersion)), tostring(fields)), 0)
 	end
 	local copy = table.clone(record)
 	copy.yieldPct, copy.catchMeters = fields.yieldPct, fields.catchMeters
 	copy.tierName, copy.depthVersion = fields.tierName, fields.depthVersion
 	return copyOf(species, copy) -- as saved; never rolled, never invented
+end
+
+-- Bait Run uses stable run tokens. Tank UIDs are session-local, so a quote
+-- cannot authorize a fusion after restore. A receipt may only be replayed.
+local function restoreTidebound(p, data)
+	local sequence = data.manualSequence
+	if sequence ~= nil then
+		assert(isInteger(sequence) and sequence >= 0 and sequence < 2^53, "Invalid manual catch sequence")
+		p.manualSequence = sequence
+	end
+	if data.tidebound == nil then return end
+	local state = deepCopy(data.tidebound)
+	assert(type(state) == "table" and (state.version == nil or state.version == 1), "Unsupported Tidebound save")
+	state.quote = nil
+	if state.counter == nil then state.counter = 0 end
+	assert(isInteger(state.counter) and state.counter >= 0 and state.counter <= 4, "Invalid Bait Run progress")
+	if state.lastSerial ~= nil then
+		assert(isInteger(state.lastSerial) and state.lastSerial >= 0 and state.lastSerial < 2^53, "Invalid Bait Run serial")
+		p.manualSequence = math.max(p.manualSequence, state.lastSerial)
+	end
+	for _, key in ipairs({ "bites", "skips", "fusions" }) do
+		local history = state[key]
+		if history ~= nil then
+			assert(type(history) == "table" and #history <= 12, "Invalid Tidebound receipt history")
+			for _, entry in ipairs(history) do
+				assert(type(entry.token) == "string" and type(entry.response) == "table" and entry.response.ok == true, "Invalid Tidebound receipt")
+			end
+		end
+	end
+	if state.offers ~= nil then
+		assert(type(state.offers) == "table" and #state.offers <= 3, "Invalid Bait Run queue")
+		for _, offer in ipairs(state.offers) do
+			assert(type(offer.uid) == "string" and isCash(offer.bonus) and isFinite(offer.expiresAt), "Invalid Bait Run offer")
+		end
+	end
+	p.tidebound = state
 end
 
 -- Turn loaded data into a valid profile for this build (Store calls it after a load). Everything
@@ -2859,6 +2902,7 @@ function Profile.restore(data, now)
 		data = Profile.migrate(deepCopy(data), Profile.migrationWarn) -- an older save: converted once (see Profile.migrate)
 	end
 	local p = Profile.new(now)
+	restoreTidebound(p, data)
 	if isInteger(data.strength) and data.strength >= 0 then
 		p.strength = data.strength
 	end
@@ -3080,7 +3124,8 @@ function Profile.restore(data, now)
 		pending.serial = isInteger(data.pendingCatch.serial) and data.pendingCatch.serial or nil
 		pending.baitSerial = isInteger(data.pendingCatch.baitSerial) and data.pendingCatch.baitSerial or nil
 		pending.boosted = data.pendingCatch.boosted == true
-		pending.paid = (data.pendingCatch.paid == true or data.pendingCatch.boosted == true) or nil
+		pending.paid = (pending.paid == true or data.pendingCatch.boosted == true) or nil
+		pending.paidDerived = pending.paid
 		pending.uid = Profile.newUid(p)
 		p.pendingCatch = pending
 		if isInteger(data.pendingCatch.uid) then
@@ -3094,6 +3139,117 @@ function Profile.restore(data, now)
 	p.featured = isInteger(data.featured) and slotUidMap[data.featured] or nil
 	Profile.backfillRecords(p)
 	return p
+end
+
+-- Apply a revalidated, server-only receipt inside a private transaction draft.
+-- Normal fusions preserve the surviving slot. A full tank may include the
+-- freshly caught fish in the trio. If that copy wins, dock it in the lower
+-- of the two vacated slots without constructing a new identity or a new roll.
+-- The caller settles time at the old rate first. No cash or extra catch here.
+function Profile.applyFusion(profile, receipt)
+	local result, used = receipt.fish, receipt.removed
+	assert(receipt.ok == true and #used == 2 and isInteger(result.evolution)
+		and result.evolution >= 1 and result.evolution <= 4, "Invalid fusion receipt")
+	local carried = receipt.carriedUid
+	local pending = profile.pendingCatch
+	if carried ~= nil then
+		assert(pending and tostring(pending.uid) == carried and not Profile.firstEmptySlot(profile)
+			and not uidDocked(profile, pending), "Carried fish unavailable")
+	end
+	local indexes, seen = {}, {}
+	local paid, survivor, best = false, nil, nil
+	local stage = Profile.cosmicStage(profile)
+	for i = 1, 3 do
+		local key = if i == 1 then result.uid else used[i - 1]
+		local uid = tonumber(key)
+		assert(isInteger(uid) and uid > 0 and tostring(uid) == key and not seen[key], "Invalid fusion UID")
+		seen[key] = true
+		local index = if key == carried then 0 else slotOfUid(profile, uid)
+		assert(index, "Fusion input no longer present")
+		local row = if index == 0 then pending else profile.slots[index]
+		assert(row.speciesId == result.id and (row.evolution or 0) + 1 == result.evolution
+			and not row.pinned and not row.locked and profile.featured ~= uid, "Fusion input changed")
+		local rate = assert(Cash.baseRecordRate(row, stage))
+		if i == 1 then
+			survivor, best = row, rate
+		else
+			assert(row.tier == survivor.tier and BigCash.compare(best, rate) >= 0, "Fusion specimen mismatch")
+		end
+		paid = paid or row.paid == true or row.paidDerived == true
+		indexes[i] = index
+	end
+	assert(carried == nil or seen[carried], "Carried fish not in fusion")
+
+	local keep = indexes[1]
+	if keep == 0 then
+		keep = math.min(indexes[2], indexes[3])
+		survivor = makeEntry(profile, assert(speciesRecord(result.id)), pending)
+	end
+	survivor.evolution = result.evolution
+	if paid then survivor.paid, survivor.paidDerived = true, true end
+	for i = 2, 3 do
+		if indexes[i] ~= 0 then profile.slots[indexes[i]] = false end
+	end
+	profile.slots[keep] = survivor
+	if carried ~= nil then profile.pendingCatch = nil end
+	if profile.tidebound then profile.tidebound.quote = nil end
+	Profile.checkFeatured(profile)
+	return true, keep
+end
+
+-- Store detected a newer *same-session* revision after a lost acknowledgement.
+-- New receipts are a suffix of a bounded FIFO, never a reason to copy a wallet
+-- or a tank from storage. Anchor the suffix at the last receipt we did see.
+local function mergeHistory(mine, theirs, key, apply)
+	local saved = theirs[key]
+	if not saved or #saved == 0 then return end
+	local live = mine[key] or {}
+	local start = 1
+	if #live > 0 then
+		for _, known in ipairs(live) do
+			if known.token == saved[#saved].token then return end
+		end
+		for i = #saved, 1, -1 do
+			if saved[i].token == live[#live].token then
+				start = i + 1
+				break
+			end
+		end
+		-- Never guess which old, evicted receipts have paid out.
+		assert(start > 1, "Tidebound receipt histories diverged")
+	end
+	for i = start, #saved do
+		local entry = saved[i]
+		assert(entry.response.ok == true and type(entry.token) == "string", "Invalid Tidebound commit")
+		apply(entry.token, entry.response)
+	end
+	mine[key] = deepCopy(saved)
+end
+
+local function reconcileTidebound(base, stored)
+	local theirs = stored.tidebound
+	if not theirs then return end
+	local mine = base.tidebound or { version = 1, counter = 0 }
+	base.tidebound = mine
+	base.manualSequence = math.max(base.manualSequence or 0, stored.manualSequence or 0, theirs.lastSerial or 0)
+	if (theirs.lastSerial or 0) > (mine.lastSerial or 0) then
+		-- An unacknowledged manual bait catch may also have created an offer.
+		mine.lastSerial, mine.counter = theirs.lastSerial, theirs.counter
+		mine.offers = deepCopy(theirs.offers or {})
+	end
+	mergeHistory(mine, theirs, "bites", function(token, reply)
+		if reply.won then
+			assert(isCash(reply.reward), "Invalid Bait Run grant")
+			credit(base, reply.reward)
+		end
+		local offers = mine.offers or {}
+		for i = #offers, 1, -1 do
+			if offers[i].uid == token then table.remove(offers, i) end
+		end
+	end)
+	mergeHistory(mine, theirs, "fusions", function(_, reply)
+		Profile.applyFusion(base, reply)
+	end)
 end
 
 -- Store calls this when the data store holds a write of ours that this server never saw confirmed
@@ -3114,6 +3270,7 @@ function Profile.reconcile(base, stored)
 	if type(stored) ~= "table" then
 		return base
 	end
+	reconcileTidebound(base, stored)
 	if type(base.LuckyShop) ~= "table" then
 		base.LuckyShop = { charges = 0, minis = {}, receipts = {} }
 	end
@@ -3338,6 +3495,7 @@ function Profile.snapshot(profile, now, extras)
 				featured = (featured ~= nil and slot.uid == featured) or nil, -- (phase 22) true on the featured copy's row
 				uid = slot.uid,
 				speciesId = slot.speciesId,
+				evolution = slot.evolution or 0,
 				name = slot.name,
 				rate = Profile.slotRate(profile, i), -- digit string: this creature's own $/s right now
 				sell = Profile.releaseValue(profile, slot.speciesId, slot), -- digit string: what selling it pays right now (= what Release pays for it)

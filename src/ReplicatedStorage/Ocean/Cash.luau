@@ -8,12 +8,13 @@
 -- Phase 17 (the Bait-and-Fish kit): INDEPENDENT RARITY. A species has no rarity and no rate of its
 -- own; a copy carries its own rolled rarity (`tierName` "Common" .. "Secret", `tier` 1..6) and a
 -- copy made by this phase is a v2 record (`depthVersion` 2, `stage`, `catchMeters`). Every money
--- path reads the saved copy: Adapter.recordRate (= Income.recordRate). A copy saved before keeps its
+-- path reads the saved copy: Adapter.recordRate (Income.recordRate × evolution). A copy saved before keeps its
 -- historical rate: its rarity is the species' old index (Adapter.legacyTier), read only for those
 -- records, for previews without a tier and for the Cosmic Pearl mini buddies.
 --   Adapter.baseFor(id, tierName)                                   base $/s of a species at a rarity
 --   Adapter.rate(id, size, mutation, stage, yieldPct, catchMeters, tierName)   previews (no tier = legacy)
 --   Adapter.recordRate(record, stage [, id])                        THE rate of one saved copy
+--   Adapter.baseRecordRate(record, stage [, id])                    rate before evolution
 local BigCash = require(script.Parent.BigCash)
 local Income = require(script.Parent.Income)
 local Strength = require(script.Parent.Strength)
@@ -500,6 +501,15 @@ function Adapter.migrate(id, uid, record)
 	if type(record) ~= "table" then
 		return false, "BadSpecimen"
 	end
+	-- A missing rank is the original fish. Reject invalid stored ranks instead of
+	-- resetting a legitimately upgraded fish or granting an unbounded multiplier.
+	local rank = record.evolution
+	if rank ~= nil and (type(rank) ~= "number" or rank % 1 ~= 0 or rank < 0 or rank > 4) then
+		return false, "Unsupported evolution"
+	end
+	if record.paidDerived ~= nil and type(record.paidDerived) ~= "boolean" then
+		return false, "Invalid paid provenance"
+	end
 	if record.depthVersion ~= nil and record.depthVersion ~= 2 then
 		return false, "Unsupported catch schema"
 	end
@@ -526,7 +536,7 @@ end
 -- copy: its historical rate), size, mutation, earnings roll and landing, all as saved. `id` =
 -- the species when the record does not carry one. nil, reason for anything that does not earn or
 -- that the kit cannot vouch for (never repaired, never replaced).
-function Adapter.recordRate(record, stage, id)
+function Adapter.baseRecordRate(record, stage, id)
 	if type(record) ~= "table" then
 		return nil, "BadSpecimen"
 	end
@@ -541,6 +551,26 @@ function Adapter.recordRate(record, stage, id)
 		return nil, "BadSpecimen"
 	end
 	return amount
+end
+
+-- Multiply the single rounded, floor-checked specimen payout exactly once.
+-- Rates for old saves and catch rolls keep their historical values, and the
+-- owner's Rich pass still applies to the aquarium sum in Adapter.total.
+local evolutionFactor = table.freeze({ [0] = 1, 2, 4, 8, 16 })
+function Adapter.recordRate(record, stage, id)
+	local amount, reason = Adapter.baseRecordRate(record, stage, id)
+	if not amount then
+		return nil, reason
+	end
+	local rank = record.evolution
+	if rank == nil or rank == 0 then
+		return amount
+	end
+	local factor = evolutionFactor[rank]
+	if not factor then
+		return nil, "BadSpecimen"
+	end
+	return BigCash.mulSmall(amount, factor)
 end
 
 -- Exact dollars per second of a species AT A RARITY with the given traits, as a canonical digit

@@ -227,6 +227,7 @@ local PASSES = MONEY.passes or {} -- [key] = { id, robux, name }
 local PACKS = MONEY.packs or {} -- [key] = { id, robux, coins }
 
 local LiftService = {}
+local tidebound -- optional server activities, bound once after Ocean initializes
 
 local RATE_LIMIT = 30 -- remote events accepted per player per second
 local CHARGE_GRACE = 2 -- seconds after a full meter before an abandoned charge releases itself
@@ -681,7 +682,7 @@ local function showSlot(lot, profile, slotIndex)
 	if slot then
 		speciesId = slot.speciesId
 		-- (phase 17) the COPY's rarity goes along: tier 1..6 and its name (never the species')
-		variant = { size = slot.size or "Standard", mutation = slot.mutation or "Natural", tier = slot.tier, tierName = slot.tierName }
+		variant = { uid = slot.uid, evolution = slot.evolution or 0, size = slot.size or "Standard", mutation = slot.mutation or "Natural", tier = slot.tier, tierName = slot.tierName }
 		local featured = Profile.featuredUid(profile)
 		variant.featured = (featured ~= nil and slot.uid == featured) or nil -- (phase 22) a hint for the builder
 	end
@@ -1236,11 +1237,12 @@ local function drawLot(k)
 	end
 end
 
--- (phase 10) The server builds NO world ProximityPrompt: the bait stall and the pull-up bar are
+-- (phase 10) The bait shop and gym use no world ProximityPrompt: the bait stall and the pull-up bar are
 -- opened by the client from walk-on pads (PierBuilder's parts tagged OceanPad). What is left here
 -- only notices a rebuilt pier (PierBuilder.build() ran again) and draws that lot's things on it;
 -- and it keeps every holder's RespawnLocation on the Spawn of the pier that is there now.
 local function watchPier()
+	if tidebound then tidebound.watch() end
 	for k = 1, Lots.count do
 		local pier = pierOf(k)
 		if pier and pier ~= lastPier[k] then
@@ -1386,6 +1388,12 @@ end
 
 -- nobody answered: dock in the first empty slot if any, else release. Never leaves the player stuck.
 local function autoResolve(session)
+	if session.fusionHold then
+		-- A save may have taken the original carried catch. The confirmed
+		-- receipt or a later reconciliation clears the hold.
+		session.fusionExpired = true
+		return
+	end
 	local now = clock()
 	local ok = false
 	local slot = Profile.firstEmptySlot(session.profile)
@@ -1622,6 +1630,11 @@ function LiftService.newBaitAdapter(atomic, findSession, options)
 		local pending = Profile.pendingFrom(fish, { baitSerial = attempt.serial, boosted = false, paid = true }) -- paid: caught with a paid-odds item
 		pending.uid = Profile.newUid(draft)
 		draft.pendingCatch = pending
+		-- Only this new-slam branch can advance the counter. A CommitBait retry
+		-- returns the old receipt without re-entering applyCatch.
+		if options.recordManual and not attempt.feast then
+			options.recordManual(draft, pending, attempt.baitId)
+		end
 		if Profile.isFinite(attempt.depth) then
 			Profile.recordLanding(draft, attempt.depth) -- the confirmed landing of this slam
 		end
@@ -1665,6 +1678,9 @@ local baitAdapter = LiftService.newBaitAdapter(baitTransaction, function(userId)
 end, {
 	studio = function()
 		return isStudio
+	end,
+	recordManual = function(draft, fish, lureId)
+		if tidebound then tidebound.record(draft, fish, lureId) end
 	end,
 	durableCommit = type(T.bait) == "table" and T.bait.durableCommit == true, -- (phase 17: false. A baited catch debits nothing)
 })
@@ -1946,7 +1962,7 @@ local function enterPending(session, result)
 	end
 
 	-- a committed reward always survives a presentation failure: nobody answers -> auto-resolved
-	armDecision(session, result, T.timing.decisionTimeout)
+	armDecision(session, result, T.timing.decisionTimeout + (result.baitRun and 36 or 0))
 
 	-- a landing that unlocked a bait shows on the stall's shelf (of the player's own lot)
 	do
@@ -2041,6 +2057,10 @@ local function commit(session, heldMs, wantQuick, now)
 	end
 	-- THE SAVED COPY, until docked or released: every later money path reads this record
 	profile.pendingCatch = Profile.pendingFrom(fish, { boosted = false })
+	local invite
+	if tidebound and not auto and not gift and not first then
+		invite = tidebound.record(profile, profile.pendingCatch, (Profile.baitEquipped(profile)))
+	end
 
 	local result = buildResult(session, profile.pendingCatch, {
 		seq = seq,
@@ -2063,6 +2083,7 @@ local function commit(session, heldMs, wantQuick, now)
 		attempt = attempt,
 	}, now)
 
+	result.baitRun = invite
 	if profile.strength ~= strengthBefore then
 		refreshProgress(session)
 		announceLevel(session, result.slamLevel)
@@ -2261,6 +2282,7 @@ local function commitBaited(session, heldMs, wantQuick, now)
 		feast = pending.feast == true,
 		attempt = { serial = run.serial, startStrength = strengthBefore, landedMeters = landed },
 	}, clock())
+	if tidebound and not pending.feast then result.baitRun = tidebound.offer(profile) end
 	enterPending(session, result)
 end
 
@@ -2300,6 +2322,7 @@ local function onBegin(player, seq, optionsA, optionsB)
 		sendSnapshot(session)
 	end
 
+	if session.fusionHold then return refuseBegin("Busy") end
 	if session.pending then
 		refuseBegin("PendingCatch")
 		return
@@ -2474,6 +2497,7 @@ local function onDecision(player, catchId, choice, slotIndex, expectUid)
 	if not session then
 		return
 	end
+	if session.fusionHold then deny(session, "Busy") return end
 	if not Profile.isInteger(catchId) or type(choice) ~= "string" or not CHOICES[choice] then
 		deny(session, "BadArguments")
 		return
@@ -3269,6 +3293,42 @@ local function whenIdleResults(userId, fn)
 	return table.unpack(results, 2, results.n)
 end
 
+-- Partial rollback is safe. Stored evolution rates remain active when either
+-- attribute on ReplicatedStorage.Ocean is false. Never publish preview grants.
+function LiftService.bindTidebound()
+	local folder = assert(ReplicatedStorage:FindFirstChild("Tidebound"), "Missing Tidebound")
+	local remote = folder:FindFirstChild("Action") or Instance.new("RemoteFunction")
+	remote.Name = "Action"
+	local runtime = require(script.Parent.TideboundRuntime)
+	tidebound = runtime.bind({
+		remote = remote, store = Store, Profile = Profile, Cash = Cash, species = Config.species, now = serverNow,
+		guid = function() return HttpService:GenerateGUID(false) end,
+		session = function(player) return sessions[player] end,
+		whenIdle = whenIdleResults,
+		enabled = function(key) return Ocean:GetAttribute(key .. "Enabled") ~= false end,
+		mount = function() return require(script.Parent.FusionStation).mount() end,
+		changed = function(session, fused, positions)
+			if fused then
+				if session.pending and session.pending.carrying and not session.profile.pendingCatch then
+					session.pending, session.pendingCopy, session.state = nil, nil, "Idle"
+					session.attemptId += 1
+				end
+				if positions then
+					for _, index in ipairs(positions) do refreshSlot(session, index) end
+				else
+					refreshPier(session)
+				end
+				if session.fusionExpired then
+					session.fusionExpired = nil
+					if session.pending then autoResolve(session) return end
+				end
+			end
+			sendSnapshot(session)
+		end,
+	})
+	remote.Parent = folder
+end
+
 local marketHost = {}
 
 -- session, rate limit and timing: nothing but a read while a lift is in flight (the lift keeps its
@@ -3489,6 +3549,7 @@ local function onPin(player, slotIndex, pinned)
 	if not session then
 		return
 	end
+	if session.fusionHold then deny(session, "Busy") return end
 	if not isSlotIndex(slotIndex) or type(pinned) ~= "boolean" then
 		deny(session, "BadArguments")
 		return
@@ -3523,6 +3584,7 @@ local function onShowcase(player, action, value)
 	if not session then
 		return
 	end
+	if session.fusionHold then deny(session, "Busy") return end
 	local kind = action == "favourite" and "favourite" or "feature"
 	local bucket = session.showcase
 	if not bucket then
@@ -3586,6 +3648,7 @@ local function onTank(player, action, value)
 	if not session then
 		return
 	end
+	if session.fusionHold then deny(session, "Busy") return end
 	if action ~= "sell" or type(value) ~= "table" then
 		deny(session, "BadArguments", { action = action == "sell" and "sell" or "tank" })
 		sendSnapshot(session)
@@ -3665,6 +3728,7 @@ local function onPreview(player, action, value, extra)
 	if not session then
 		return
 	end
+	if session.fusionHold then deny(session, "Busy") return end
 
 	if action == "species" then
 		if value == nil then
@@ -4089,7 +4153,7 @@ local function onPlayerRemoving(player)
 	-- an undecided catch is settled now (behind any write in flight), then the final save and the
 	-- session lock are given back
 	Store.whenIdle(userId, function()
-		pcall(Profile.settlePending, session.profile, clock())
+		if not session.fusionHold then pcall(Profile.settlePending, session.profile, clock()) end
 	end)
 	task.spawn(Store.release, userId)
 
@@ -4291,6 +4355,10 @@ function LiftService.start(options)
 		pierOf = options.pierOf
 	end
 
+	if not options.noPier and not options.noLoops then
+		local ok, why = pcall(LiftService.bindTidebound)
+		if not ok then warn("[LiftService] Tidebound unavailable: " .. tostring(why)) end
+	end
 	connect("Begin", onBegin)
 	connect("Release", onRelease)
 	connect("Cancel", onCancel)
@@ -4409,7 +4477,7 @@ function LiftService.shutdown(timeout)
 	running = false
 	for _, session in pairs(sessions) do
 		Store.whenIdle(session.player.UserId, function()
-			pcall(Profile.settlePending, session.profile, clock())
+			if not session.fusionHold then pcall(Profile.settlePending, session.profile, clock()) end
 		end)
 	end
 	if Store.started then
@@ -4425,6 +4493,7 @@ end
 
 -- tests: end the background loops and forget every session (nothing is saved)
 function LiftService.stop()
+	if tidebound then tidebound.destroy() tidebound = nil end
 	running = false
 	if gymShutdown then
 		pcall(gymShutdown) -- the kit's GymServer lets go of the event, the heartbeat and its sessions

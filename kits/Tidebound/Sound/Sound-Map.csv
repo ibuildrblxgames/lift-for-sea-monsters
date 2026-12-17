@@ -1,0 +1,13 @@
+File,Seconds,Loop,RMS dBFS,4x peak dBTP,Trigger
+Tap.wav,0.12,no,-24.1,-9.7,Button press
+Move.wav,0.18,no,-24.1,-11.1,Bait changes lane
+Select.wav,0.27,no,-22.1,-9.3,Add specimen to a fusion slot
+Clear.wav,0.42,no,-22.1,-7.8,Safe pass through a wave
+Hit.wav,0.36,no,-20.2,-5.0,Hazard collision
+Bite.wav,0.33,no,-22.4,-4.9,Bite input and jaw snap
+Miss.wav,0.65,no,-23.1,-11.0,"Lost bonus, base catch retained"
+Rush.wav,0.9,no,-23.1,-9.9,Underwater entry
+Win.wav,1.7,no,-21.1,-6.1,Bait Run bonus confirmed
+Charge.wav,1.6,no,-20.1,-6.0,Three specimens spiral inward
+Fusion.wav,2.3,no,-20.3,-4.6,New evolution reveal
+LabLoop.wav,8,yes,-32.0,-20.9,Optional quiet proximity ambience

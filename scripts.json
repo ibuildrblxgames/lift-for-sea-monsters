@@ -39,7 +39,7 @@
   "path": "ReplicatedStorage.Ocean.Cash",
   "class": "ModuleScript",
   "file": "src/ReplicatedStorage/Ocean/Cash.luau",
-  "lines": 709
+  "lines": 739
  },
  {
   "path": "ReplicatedStorage.Ocean.Catalog",
@@ -468,6 +468,42 @@
   "lines": 560
  },
  {
+  "path": "ReplicatedStorage.Tidebound.Client.Audio",
+  "class": "ModuleScript",
+  "file": "src/ReplicatedStorage/Tidebound/Client/Audio.luau",
+  "lines": 44
+ },
+ {
+  "path": "ReplicatedStorage.Tidebound.Client.Controller",
+  "class": "ModuleScript",
+  "file": "src/ReplicatedStorage/Tidebound/Client/Controller.luau",
+  "lines": 241
+ },
+ {
+  "path": "ReplicatedStorage.Tidebound.Client.Dive",
+  "class": "ModuleScript",
+  "file": "src/ReplicatedStorage/Tidebound/Client/Dive.luau",
+  "lines": 726
+ },
+ {
+  "path": "ReplicatedStorage.Tidebound.Client.Lab",
+  "class": "ModuleScript",
+  "file": "src/ReplicatedStorage/Tidebound/Client/Lab.luau",
+  "lines": 694
+ },
+ {
+  "path": "ReplicatedStorage.Tidebound.Shared.Art",
+  "class": "ModuleScript",
+  "file": "src/ReplicatedStorage/Tidebound/Shared/Art.luau",
+  "lines": 671
+ },
+ {
+  "path": "ReplicatedStorage.Tidebound.Shared.AudioIds",
+  "class": "ModuleScript",
+  "file": "src/ReplicatedStorage/Tidebound/Shared/AudioIds.luau",
+  "lines": 7
+ },
+ {
   "path": "ReplicatedStorage.TidefitFX",
   "class": "ModuleScript",
   "file": "src/ReplicatedStorage/TidefitFX.luau",
@@ -504,6 +540,12 @@
   "lines": 124
  },
  {
+  "path": "ServerScriptService.Ocean.FusionStation",
+  "class": "ModuleScript",
+  "file": "src/ServerScriptService/Ocean/FusionStation.luau",
+  "lines": 108
+ },
+ {
   "path": "ServerScriptService.Ocean.GymServer",
   "class": "ModuleScript",
   "file": "src/ServerScriptService/Ocean/GymServer.luau",
@@ -525,7 +567,7 @@
   "path": "ServerScriptService.Ocean.LiftService",
   "class": "ModuleScript",
   "file": "src/ServerScriptService/Ocean/LiftService.luau",
-  "lines": 4478
+  "lines": 4547
  },
  {
   "path": "ServerScriptService.Ocean.LuckyProducts",
@@ -549,7 +591,7 @@
   "path": "ServerScriptService.Ocean.PierBuilder",
   "class": "ModuleScript",
   "file": "src/ServerScriptService/Ocean/PierBuilder/init.luau",
-  "lines": 4334
+  "lines": 4339
  },
  {
   "path": "ServerScriptService.Ocean.PierBuilder.GlassAquarium",
@@ -561,7 +603,7 @@
   "path": "ServerScriptService.Ocean.Profile",
   "class": "ModuleScript",
   "file": "src/ServerScriptService/Ocean/Profile.luau",
-  "lines": 3427
+  "lines": 3585
  },
  {
   "path": "ServerScriptService.Ocean.RoyalFeast",
@@ -634,6 +676,24 @@
   "class": "ModuleScript",
   "file": "src/ServerScriptService/Ocean/Tests/Phase9.luau",
   "lines": 681
+ },
+ {
+  "path": "ServerScriptService.Ocean.TideboundRules",
+  "class": "ModuleScript",
+  "file": "src/ServerScriptService/Ocean/TideboundRules.luau",
+  "lines": 415
+ },
+ {
+  "path": "ServerScriptService.Ocean.TideboundRuntime",
+  "class": "ModuleScript",
+  "file": "src/ServerScriptService/Ocean/TideboundRuntime.luau",
+  "lines": 179
+ },
+ {
+  "path": "ServerScriptService.Ocean.TideboundService",
+  "class": "ModuleScript",
+  "file": "src/ServerScriptService/Ocean/TideboundService.luau",
+  "lines": 70
  },
  {
   "path": "ServerScriptService.UpdateAnnouncement",
@@ -9195,7 +9255,7 @@
   "path": "StarterPlayer.StarterPlayerScripts.Ocean.Controller",
   "class": "LocalScript",
   "file": "src/StarterPlayer/StarterPlayerScripts/Ocean/Controller.client.luau",
-  "lines": 2874
+  "lines": 2968
  },
  {
   "path": "StarterPlayer.StarterPlayerScripts.Ocean.CubeView",
@@ -9297,13 +9357,19 @@
   "path": "StarterPlayer.StarterPlayerScripts.Ocean.TankPanel",
   "class": "ModuleScript",
   "file": "src/StarterPlayer/StarterPlayerScripts/Ocean/TankPanel.luau",
-  "lines": 2936
+  "lines": 2992
  },
  {
   "path": "StarterPlayer.StarterPlayerScripts.Ocean.TankSwim",
   "class": "ModuleScript",
   "file": "src/StarterPlayer/StarterPlayerScripts/Ocean/TankSwim.luau",
-  "lines": 835
+  "lines": 940
+ },
+ {
+  "path": "StarterPlayer.StarterPlayerScripts.Ocean.TideboundClient",
+  "class": "ModuleScript",
+  "file": "src/StarterPlayer/StarterPlayerScripts/Ocean/TideboundClient.luau",
+  "lines": 128
  },
  {
   "path": "StarterPlayer.StarterPlayerScripts.Ocean.TrainShow",

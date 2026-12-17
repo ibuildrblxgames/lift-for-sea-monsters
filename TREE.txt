@@ -39,7 +39,7 @@ PlayerEmulatorService [PlayerEmulatorService]
 Players [Players]
 ProximityPromptService [ProximityPromptService]
 ReplicatedFirst [ReplicatedFirst]
-ReplicatedStorage [ReplicatedStorage] (8)
+ReplicatedStorage [ReplicatedStorage] (9)
   Ocean [Folder] (18)
     CatchMath [ModuleScript]
     Config [ModuleScript]
@@ -43156,6 +43156,15 @@ ReplicatedStorage [ReplicatedStorage] (8)
       Procession [Model] (40)
         Detail [Part] x40
       Origin [Part]
+  Tidebound [Folder] (2)
+    Client [Folder] (4)
+      Audio [ModuleScript]
+      Controller [ModuleScript]
+      Dive [ModuleScript]
+      Lab [ModuleScript]
+    Shared [Folder] (2)
+      Art [ModuleScript]
+      AudioIds [ModuleScript]
   TidefitFX [ModuleScript]
   OceanDive [ModuleScript]
   FirstBite [ModuleScript] (3)
@@ -43750,7 +43759,7 @@ ScriptService [ScriptService]
 Selection [Selection]
 SerializationService [SerializationService]
 ServerScriptService [ServerScriptService] (4)
-  Ocean [Folder] (15)
+  Ocean [Folder] (19)
     LiftService [ModuleScript]
     PierBuilder [ModuleScript] (1)
       GlassAquarium [ModuleScript]
@@ -43775,6 +43784,10 @@ ServerScriptService [ServerScriptService] (4)
     BaitCatalog [ModuleScript]
     BaitService [ModuleScript]
     MarketRoute [ModuleScript]
+    FusionStation [ModuleScript]
+    TideboundRules [ModuleScript]
+    TideboundRuntime [ModuleScript]
+    TideboundService [ModuleScript]
     Bootstrap [Script]
   UpdateAnnouncement [Script]
   GroupReward [Script]
@@ -45453,7 +45466,7 @@ StarterPack [StarterPack]
 StarterPlayer [StarterPlayer] (2)
   StarterCharacterScripts [StarterCharacterScripts]
   StarterPlayerScripts [StarterPlayerScripts] (9)
-    Ocean [Folder] (25)
+    Ocean [Folder] (26)
       Controller [LocalScript]
       CameraRig [ModuleScript]
       Chain [ModuleScript]
@@ -45479,6 +45492,7 @@ StarterPlayer [StarterPlayer] (2)
       TankLife [ModuleScript]
       TankBubbles [ModuleScript]
       DepthGauge [ModuleScript]
+      TideboundClient [ModuleScript]
     OceanGymUI [LocalScript]
     BaitMarket [LocalScript] (1)
       MarketBridge [ModuleScript]
