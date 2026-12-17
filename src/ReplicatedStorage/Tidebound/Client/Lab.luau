@@ -604,7 +604,14 @@ function Lab.open(ctx,done)
                 local summary=frame(pageView,"Output",x,y+48+3*stride,w,stride-6,"103D41",11)
                 text(summary,"Result   /   "..ranks[quote.evolution+1],11,3,w*.56-12,26,17,mint,true)
                 text(summary,ctx.cash(quote.rate).."/s",w*.56,3,w*.44-10,26,19,gold)
-                text(summary,"$"..quote.rate.." / sec",11,29,w-22,stride-39,12,paper)
+                -- Compare the selected copies, including any carried catch. Never round
+                -- the digit strings through a floating-point conversion for comparison.
+                local before,after=quote.combined,quote.rate
+                local lower=#after<#before or (#after==#before and after<before)
+                local comparison=if group.carried then "Three fish combined" elseif lower then "Income drops"
+                    elseif before==after then "Same income" else "Income rises"
+                local rates=if group.carried then ctx.cash(before).."/s" else ctx.cash(before).."/s   →   "..ctx.cash(after).."/s"
+                text(summary,comparison.."    "..rates,11,28,w-22,stride-37,15,if lower and not group.carried then coral else paper,true)
             end
         end
 
@@ -626,7 +633,7 @@ function Lab.open(ctx,done)
         elseif review then
             label="Fuse 3 into 1"
             hint=if group.carried then "Includes your carried catch. Both fish marked USE are permanently consumed."
-                else "3 fish together   "..ctx.cash(quote.combined).."/s.   You permanently lose both USE fish."
+                else "Free 2 tank slots. Both fish marked USE are permanently consumed."
             action=fuse
         else
             label="Review fusion"

@@ -483,13 +483,13 @@
   "path": "ReplicatedStorage.Tidebound.Client.Dive",
   "class": "ModuleScript",
   "file": "src/ReplicatedStorage/Tidebound/Client/Dive.luau",
-  "lines": 726
+  "lines": 734
  },
  {
   "path": "ReplicatedStorage.Tidebound.Client.Lab",
   "class": "ModuleScript",
   "file": "src/ReplicatedStorage/Tidebound/Client/Lab.luau",
-  "lines": 694
+  "lines": 701
  },
  {
   "path": "ReplicatedStorage.Tidebound.Shared.Art",

@@ -340,8 +340,16 @@ local function layout(ctx,offer)
     local ring,edge=circle(arena,"Target",8,white,3)
     local pulse,glow=circle(arena,"Sonar",9,mint,3)
     local toast=label(arena,"",white,24,10)
-    toast.Size=scale(.94,.14)
-    toast.Position=scale(.03,.812)
+    -- Hazards rise from the bottom. Keep the cue clear of them and the lane signs.
+    toast.AnchorPoint=Vector2.new(.5,0)
+    toast.Size=scale(.54,.115)
+    toast.Position=scale(.5,.025)
+    toast.BackgroundColor3=rgb(navy)
+    toast.BackgroundTransparency=.09
+    round(toast,12)
+    create("UISizeConstraint","CueBounds",toast,{MaxSize=Vector2.new(266,40)})
+    create("UIPadding","CuePadding",toast,{PaddingLeft=UDim.new(.04,0),PaddingRight=UDim.new(.04,0),
+        PaddingTop=UDim.new(.08,0),PaddingBottom=UDim.new(.08,0)})
     toast.Font=Enum.Font.GothamBlack
     local timer=frame("Timer",arena,10,navy,.15)
     timer.Size=UDim2.new(1,0,0,6)
