@@ -1,0 +1,5 @@
+*.rbxl binary
+*.rbxmx linguist-generated
+*.png binary
+*.jpg binary
+src/ServerStorage/** linguist-generated

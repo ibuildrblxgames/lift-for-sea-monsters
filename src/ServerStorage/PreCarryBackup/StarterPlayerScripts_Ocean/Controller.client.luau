@@ -1,0 +1,1867 @@
+--!nonstrict
+-- LIFT THE OCEAN! / Controller (client entry). Owns input, the local attempt state and the
+-- timeline; wires the presentation modules (DockShow, DiveShow) to the HUD through hooks and
+-- talks to the server through Remotes. The server is authoritative for every reward.
+--
+-- Local modes: Idle -> Charging -> Show -> Decision -> (Show: resolving) -> Idle
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Workspace = game:GetService("Workspace")
+
+local player = Players.LocalPlayer
+local Ocean = ReplicatedStorage:WaitForChild("Ocean")
+
+local Config = require(Ocean:WaitForChild("Config"))
+local CatchMath = require(Ocean:WaitForChild("CatchMath"))
+local Remotes = require(Ocean:WaitForChild("Remotes"))
+local FishFactory = require(Ocean:WaitForChild("FishFactory"))
+local CubeFactory = require(Ocean:WaitForChild("CubeFactory"))
+
+local CameraRig = require(script.Parent:WaitForChild("CameraRig"))
+local Sfx = require(script.Parent:WaitForChild("Sfx"))
+local HUD = require(script.Parent:WaitForChild("HUD"))
+local DockShow = require(script.Parent:WaitForChild("DockShow"))
+local DiveShow = require(script.Parent:WaitForChild("DiveShow"))
+local TrainShow = require(script.Parent:WaitForChild("TrainShow"))
+local Ambience = require(script.Parent:WaitForChild("Ambience"))
+
+-- optional modules: the game must keep working when one is missing or fails to load
+local function optional(parent, name, timeout)
+	local inst = parent:WaitForChild(name, timeout or 3)
+	if not inst then
+		return nil
+	end
+	local ok, mod = pcall(require, inst)
+	if ok then
+		return mod
+	end
+	warn("[Ocean] optional module failed: " .. name .. ": " .. tostring(mod))
+	return nil
+end
+local EquipView = optional(script.Parent, "EquipView")
+-- exact big-number cash (digit strings): formatting only on this side
+local Cash = optional(Ocean, "Cash")
+local cashReady = type(Cash) == "table" and type(Cash.short) == "function" and type(Cash.BigCash) == "table"
+-- a number (older server) or a digit string -> a canonical digit string, or nil
+local function cashString(v)
+	if not cashReady then
+		return nil
+	end
+	if type(v) == "string" and Cash.BigCash.valid(v) then
+		return v
+	elseif type(v) == "number" then
+		local s = Cash.fromLegacy(v)
+		return s
+	end
+	return nil
+end
+-- "$8Qa" for the screen
+local function money(v)
+	local s = cashString(v)
+	if s then
+		return Cash.short(s)
+	end
+	return "$" .. tostring(v or 0)
+end
+-- is cash a < cash b? (never compares digit strings as text)
+local function cashLess(a, b)
+	local x, y = cashString(a), cashString(b)
+	if x and y then
+		return Cash.BigCash.compare(x, y) < 0
+	end
+	return (tonumber(a) or 0) < (tonumber(b) or 0)
+end
+-- the owner's Lucky Shop (Robux shop screen) and the mini buddies that follow players around
+local LuckyShop = optional(script.Parent, "LuckyShop")
+local MiniBuddy = optional(script.Parent, "MiniBuddy")
+local shopReady = type(LuckyShop) == "table" and type(LuckyShop.init) == "function" and type(LuckyShop.open) == "function"
+-- the Bait Shop (cash food for the chain, 5 uses per pack) and the food cage drawn on the chain.
+-- Both are presentation: the server decides what is owned, equipped and used by a lift.
+local BaitShop = optional(script.Parent, "BaitShop")
+local baitReady = type(BaitShop) == "table" and type(BaitShop.init) == "function" and type(BaitShop.open) == "function"
+local BaitCage = optional(ReplicatedStorage, "BaitCage")
+local CollectionService = game:GetService("CollectionService")
+local FX = optional(ReplicatedStorage, "TidefitFX")
+local AssetIds = optional(Ocean, "AssetIds")
+local SoundService = game:GetService("SoundService")
+
+-- the owner's effect sounds: hand TidefitFX the uploaded ids
+if type(FX) == "table" and type(AssetIds) == "table" and type(FX.Assets) == "table" and type(FX.Assets.Sounds) == "table" then
+	local ids = {}
+	for cue in pairs(FX.Assets.Sounds) do
+		local id = AssetIds.sounds and AssetIds.sounds["audio/" .. cue]
+		local n = id and tonumber(string.match(id, "%d+"))
+		if n then
+			ids[cue] = n
+		end
+	end
+	for cue, n in pairs(ids) do
+		FX.Assets.Sounds[cue] = n
+	end
+end
+
+-- LIVING DEPTHS: the owner's underwater view (ReplicatedStorage.OceanDive + OceanStages) draws
+-- the dive in its own viewport, above the world and below the HUD. DiveShow keeps the timeline,
+-- the hooks and the cube; its own 3D depth stages are switched off while the kit view is used.
+local OceanDive = optional(ReplicatedStorage, "OceanDive")
+local kitReady = type(OceanDive) == "table" and type(OceanDive.Play) == "function" and type(OceanDive.ZoneAt) == "function"
+if kitReady then
+	DiveShow.useKitStages = false
+end
+local diveCancel = nil
+local visitedZones = {}
+
+-- FIRST BITE: the owner's full 3D bait encounter (ReplicatedStorage.FirstBite with its Stage, Reel
+-- and Fx children). It is a presentation only: the catch is already decided and saved by the server
+-- before it plays, and nothing in here rolls, grants or retries anything. It has art for exactly one
+-- creature (the kit's golden_sea_dragon = our Gilded Tide Dragon, in Atlantis), so it plays only for
+-- that confirmed catch: on its first discovery, and on repeat catches only while the attribute
+-- FirstBiteRepeat on ReplicatedStorage.Ocean is true. Every other catch keeps the normal flow.
+local FirstBite = optional(ReplicatedStorage, "FirstBite", 5)
+local firstBiteReady = type(FirstBite) == "table" and type(FirstBite.Play) == "function" and type(FirstBite.Preload) == "function"
+local FIRST_BITE_SPECIES = "59-Gilded-Tide-Dragon"
+local FIRST_BITE_NAME = "Gilded Tide Dragon"
+local FIRST_BITE_BAIT = "trident_sushi" -- the encounter belongs to this food (the owner's Bait Shop brief)
+local firstBiteSeen = false -- played once this session already
+local FIRST_BITE_SOUND = 131052728492512 -- the kit's mix.wav, uploaded to the owner's account
+local biteHandle = nil
+if firstBiteReady then
+	task.spawn(function()
+		local ok, err = pcall(FirstBite.Preload)
+		if not ok then
+			firstBiteReady = false
+			warn("[Ocean] First Bite could not preload; catches use the normal reveal: " .. tostring(err))
+		end
+	end)
+end
+local function firstBiteWanted(r, quick)
+	if not firstBiteReady or quick or type(r) ~= "table" then
+		return false
+	end
+	if r.speciesId ~= FIRST_BITE_SPECIES or r.name ~= FIRST_BITE_NAME then
+		return false
+	end
+	if CameraRig.reducedMotion == true then
+		return false -- a player who asked for less motion gets the normal still result
+	end
+	if r.isNew == true or Ocean:GetAttribute("FirstBiteRepeat") == true then
+		return true -- the first discovery always gets the encounter, whatever is on the chain
+	end
+	-- a repeat catch gets it once per session, and only when the dragon was caught with its own food
+	return r.baitId == FIRST_BITE_BAIT and not firstBiteSeen
+end
+local function commas(n)
+	local s = string.format("%.0f", tonumber(n) or 0)
+	local out = string.reverse((string.gsub(string.reverse(s), "(%d%d%d)", "%1,")))
+	return (string.gsub(out, "^,", ""))
+end
+
+local function stopUnderwater()
+	local cancel = diveCancel
+	diveCancel = nil
+	if cancel then
+		pcall(cancel)
+	end
+	local handle = biteHandle
+	biteHandle = nil
+	if handle then
+		pcall(function()
+			handle:Cancel()
+		end)
+	end
+end
+
+local function fxSound(cue, volume)
+	if type(FX) == "table" and type(FX.Sound) == "function" then
+		pcall(FX.Sound, cue, SoundService, volume)
+	end
+end
+
+local T = Config.tuning
+local L = Config.layout
+-- The slam meter BOUNCES: the marker climbs to the top (the green zone is the end of the bar),
+-- comes back down, and so on, until a click stops it. An older Config without the new fields
+-- behaves like the old one-way meter.
+local METER_MS = T.meter.sweepMs or T.meter.durationMs or 1200
+local METER_MAX_MS = T.meter.maxMs or T.meter.durationMs or METER_MS
+local STOP_GUARD = 0.18 -- seconds after the start during which a click cannot stop the meter
+local function meterAt(ms)
+	if type(CatchMath.meterAt) == "function" then
+		return CatchMath.meterAt(ms)
+	end
+	return math.clamp(ms / METER_MS, 0, 1)
+end
+
+local WHITE = Color3.fromRGB(255, 255, 255)
+local AQUA = Color3.fromRGB(190, 245, 255)
+local GOLD = Color3.fromRGB(255, 214, 92)
+
+----------------------------------------------------------------------------------------
+-- state
+----------------------------------------------------------------------------------------
+local S = {
+	mode = "Idle",
+	seq = 0,
+	trainSeq = 0,
+	snapshot = nil,
+	results = {}, -- seq -> result
+	holdSource = nil,
+	holdInput = nil,
+	chargeStart = 0,
+	runId = 0,
+	cube = nil,
+	activeResult = nil,
+	wantQuick = false,
+	training = false,
+	auto = false, -- AUTO lift is on
+	trainSource = nil,
+	lastTrainSent = 0,
+	firstAttemptDone = false,
+	studio = false,
+	recovering = false,
+	lastSyncAt = 0,
+	lastDecision = nil,
+}
+
+local remote = {}
+for _, name in ipairs(Remotes.names) do
+	remote[name] = Remotes.get(name)
+end
+
+local function fire(name, ...)
+	local ev = remote[name]
+	if ev then
+		ev:FireServer(...)
+	end
+end
+
+local IS_STUDIO = RunService:IsStudio()
+local bootClock = os.clock()
+
+-- Studio-only trace of the lift timeline (shows up in the Output window and the Studio log)
+local function trace(...)
+	if IS_STUDIO then
+		print(string.format("[Ocean %.2f]", os.clock() - bootClock), ...)
+	end
+end
+
+local function safe(label, fn, ...)
+	local ok, err = pcall(fn, ...)
+	if not ok then
+		warn("[Ocean] " .. label .. ": " .. tostring(err))
+	end
+	return ok
+end
+
+-- Lucky Shop calls: every one is optional and can never break the lift
+local function shopCall(name, ...)
+	if shopReady and type(LuckyShop[name]) == "function" then
+		return safe("shop." .. name, LuckyShop[name], ...)
+	end
+	return false
+end
+local function baitCall(name, ...)
+	if baitReady and type(BaitShop[name]) == "function" then
+		return safe("bait." .. name, BaitShop[name], ...)
+	end
+	return false
+end
+local function baitOpen()
+	if baitReady and type(BaitShop.isOpen) == "function" then
+		local ok, open = pcall(BaitShop.isOpen)
+		return ok and open == true
+	end
+	return false
+end
+-- the food an ordinary manual lift would carry right now (nil = bare chain)
+local function equippedFood(snap)
+	local shop = snap and snap.baitShop
+	if type(shop) ~= "table" or shop.eligible == false then
+		return nil
+	end
+	local id = shop.equipped
+	if type(id) ~= "string" or (tonumber(shop.portions) or 0) < 1 then
+		return nil
+	end
+	return id
+end
+-- the cage's picture row for a food id (nil when there is none)
+local function foodRow(id)
+	if type(id) ~= "string" or type(BaitCage) ~= "table" or type(BaitCage.row) ~= "function" then
+		return nil
+	end
+	local ok, row = pcall(BaitCage.row, id)
+	return ok and type(row) == "table" and row or nil
+end
+local shopSeenOpenAt = 0
+local function shopOpen()
+	if baitOpen() then
+		shopSeenOpenAt = os.clock() -- the B that closes the Bait Shop must not open the Lucky Shop
+		return true
+	end
+	if shopReady and type(LuckyShop.isOpen) == "function" then
+		local ok, open = pcall(LuckyShop.isOpen)
+		if ok and open == true then
+			shopSeenOpenAt = os.clock()
+			return true
+		end
+	end
+	return false
+end
+
+----------------------------------------------------------------------------------------
+-- helpers
+----------------------------------------------------------------------------------------
+local function character()
+	return player.Character
+end
+
+local function rootPart()
+	local char = character()
+	return char and char:FindFirstChild("HumanoidRootPart")
+end
+
+local function isAlive()
+	local char = character()
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	return hum ~= nil and hum.Health > 0 and rootPart() ~= nil
+end
+
+local function flatDistance(a, b)
+	local dx, dz = a.X - b.X, a.Z - b.Z
+	return math.sqrt(dx * dx + dz * dz)
+end
+
+local function pierPoint(v)
+	return L.origin:PointToWorldSpace(v)
+end
+
+local function nearStation()
+	local root = rootPart()
+	return root ~= nil and flatDistance(root.Position, pierPoint(L.feetMarker)) <= L.stationRadius
+end
+
+local function nearBench()
+	local root = rootPart()
+	return root ~= nil and flatDistance(root.Position, pierPoint(L.training)) <= L.trainRadius
+end
+
+local function typing()
+	return UserInputService:GetFocusedTextBox() ~= nil
+end
+
+local function requestSync()
+	local now = os.clock()
+	if now - S.lastSyncAt > 0.5 then
+		S.lastSyncAt = now
+		fire("Sync")
+	end
+end
+
+local DENY_TEXT = {
+	TooFar = "Step up to the bar",
+	NotAlive = nil,
+	Busy = nil,
+	PendingCatch = "Choose what to do with your catch first",
+	SlotFull = "That tank slot is taken",
+	SlotPinned = "That creature is pinned",
+	TooSoon = nil,
+	NotEnoughCoins = "Not enough cash yet",
+	MaxTier = "You already own the best one",
+	NotNext = "Buy the earlier ones first",
+	ZoneLocked = "Get stronger to reach that zone",
+	NoCharges = "No 100x Luck Slams left",
+	Free = nil,
+	Gone = nil,
+	NeedStrength = nil,
+	NeedCatch = nil,
+	NeedDepth = "Land a deeper slam first",
+	Locked = "Land a deeper slam to unlock that food",
+	Unavailable = "That is not available right now",
+	SaveFailed = "Could not save, so nothing was spent. Try again",
+	NotConfigured = "That is not on sale yet",
+	NeedPass = "That needs the Auto Lift pass",
+	Owned = "You already own that",
+}
+
+local function sendDecision(catchId, choice, slotIndex)
+	S.lastDecision = { catchId = catchId, choice = choice, slotIndex = slotIndex, tries = 0 }
+	fire("Decision", catchId, choice, slotIndex)
+end
+
+local function hideShowWidgets()
+	safe("hud.diveEnd", HUD.diveEnd)
+	safe("hud.oddsEnd", HUD.oddsEnd)
+	safe("hud.hideCard", HUD.hideCard)
+	safe("hud.decisionHide", HUD.decisionHide)
+end
+
+local function setIdle()
+	S.mode = "Idle"
+	S.holdSource = nil
+	S.holdInput = nil
+	S.activeResult = nil
+	S.recovering = false
+	safe("hud.setMode", HUD.setMode, "Idle")
+end
+
+-- hard stop of everything presentational. A committed reward survives: the server keeps
+-- the pending catch and we reconcile it from the next snapshot.
+local function cancelAll(reason)
+	local wasCharging = S.mode == "Charging"
+	trace("cancelAll", reason, "mode", S.mode)
+	S.runId = S.runId + 1
+	if wasCharging then
+		fire("Cancel", S.seq)
+		safe("hud.meterEnd", HUD.meterEnd, 0, "Tap")
+	end
+	S.training = false
+	stopUnderwater()
+	safe("train.cancel", TrainShow.cancel)
+	safe("dock.cancel", DockShow.cancel)
+	safe("dive.cancel", DiveShow.cancel)
+	if S.cube then
+		local cube = S.cube
+		S.cube = nil
+		safe("cube.destroy", function()
+			cube:destroy()
+		end)
+	end
+	safe("camera.finish", CameraRig.finish)
+	hideShowWidgets()
+	setIdle()
+	if reason ~= "quiet" then
+		requestSync()
+	end
+end
+
+----------------------------------------------------------------------------------------
+-- the lift
+----------------------------------------------------------------------------------------
+local function waitExhibit(slotIndex, speciesId, seconds)
+	local deadline = os.clock() + seconds
+	while os.clock() < deadline do
+		local snap = S.snapshot
+		local slot = snap and snap.slots and snap.slots[slotIndex]
+		if slot and slot.speciesId == speciesId then
+			local pier = Workspace:FindFirstChild("Ocean")
+			pier = pier and pier:FindFirstChild("Piers")
+			pier = pier and pier:FindFirstChild("Pier1")
+			local ex = pier and pier:FindFirstChild("Exhibits")
+			if ex and ex:FindFirstChild("Exhibit" .. slotIndex) then
+				return true
+			end
+		end
+		task.wait(0.05)
+	end
+	return false
+end
+
+local function finishShow(myRun)
+	if S.runId ~= myRun then
+		return
+	end
+	trace("show finished")
+	hideShowWidgets()
+	safe("dock.finish", DockShow.finish)
+	safe("camera.finish", CameraRig.finish)
+	S.cube = nil
+	setIdle()
+end
+
+local function resolveDecision(myRun, choice, slotIndex)
+	local result = S.activeResult
+	local cube = S.cube
+	if not result then
+		return
+	end
+	trace("decision", choice, slotIndex)
+	S.mode = "Show"
+	safe("hud.decisionHide", HUD.decisionHide)
+	safe("hud.hideCard", HUD.hideCard)
+	safe("hud.oddsEnd", HUD.oddsEnd)
+	safe("hud.setMode", HUD.setMode, "Show")
+
+	if choice == "Release" then
+		sendDecision(result.catchId, "Release", 0)
+		if cube then
+			S.cube = nil
+			DockShow.releaseCatch(cube)
+		end
+	else
+		if cube then
+			DockShow.dockTo(cube, slotIndex, { speciesId = result.speciesId, tier = result.tier, first = result.first })
+		end
+		if S.runId ~= myRun then
+			return
+		end
+		sendDecision(result.catchId, choice, slotIndex)
+		waitExhibit(slotIndex, result.speciesId, 2.5)
+		if cube then
+			S.cube = nil
+			safe("cube.destroy", function()
+				cube:destroy()
+			end)
+		end
+		if S.runId ~= myRun then
+			return
+		end
+		Sfx.play("coin")
+		safe("hud.worldPop", HUD.worldPop, Config.bayCubeCenter(slotIndex, 4) + Vector3.new(0, 2.6, 0), "+" .. money(result.rate) .. "/s", GOLD)
+		task.wait(result.first and 1.1 or 0.45)
+	end
+	if S.runId ~= myRun then
+		return
+	end
+	finishShow(myRun)
+end
+
+local function runShow(myRun, seq, heldMs, perfectGuess, chargeAlpha)
+	local function alive()
+		return S.runId == myRun
+	end
+	local snap = S.snapshot
+	local strength = (snap and snap.strength) or T.startStrength
+	local pearl = (snap and snap.pearl) or 1
+	local boostedRun = S.boostedSeq == seq
+	local autoRun = S.autoSeq == seq
+	-- the luck this lift is rolled with, before a Perfect: the chain's own (base + food, Royal Feast),
+	-- the plain base for an AUTO lift, exactly 100 for a 100x Luck Slam. Depth adds no luck.
+	local luckInfo = snap and type(snap.luck) == "table" and snap.luck or nil
+	local liftLuck = pearl
+	if boostedRun then
+		liftLuck = tonumber(luckInfo and luckInfo.boosted) or 100
+	elseif autoRun then
+		liftLuck = tonumber(luckInfo and luckInfo.auto) or pearl
+	end
+	-- the food on the chain for this lift (AUTO lifts and 100x slams carry none)
+	local food = (not boostedRun and not autoRun) and foodRow(equippedFood(snap)) or nil
+	-- the server says how deep this lift fishes (a shallower zone may be picked)
+	local depth = (snap and tonumber(snap.fishDepth)) or CatchMath.depthForStrength(strength)
+	local depthLuck = CatchMath.depthLuck(depth)
+
+	local function getResult()
+		return S.results[seq]
+	end
+
+	-- a tap still shows the whole lift: finish raising the bar before the slam
+	if chargeAlpha < 0.85 then
+		local dur = S.firstAttemptDone and 0.16 or 0.34
+		local t0 = os.clock()
+		while alive() do
+			local a = math.min(1, (os.clock() - t0) / dur)
+			DockShow.setCharge(chargeAlpha + (1 - chargeAlpha) * a)
+			if a >= 1 then
+				break
+			end
+			RunService.RenderStepped:Wait()
+		end
+		if not alive() then
+			return
+		end
+	end
+	S.firstAttemptDone = true
+
+	trace("slam begin", "strength", strength, "depth", depth, "heldMs", heldMs)
+	fxSound("slam_start", 0.6)
+	DockShow.slam({ strength = strength, perfect = perfectGuess, quick = false, bait = food })
+	trace("slam done", "result arrived:", getResult() ~= nil)
+	if not alive() then
+		return
+	end
+
+	local early = getResult()
+	local quick = early ~= nil and early.quick == true
+	local stamped = false
+	local shownOddsBegin = false
+	local formAt = nil
+
+	-- the kit view: ONE callback moves the depth, the zone name and the luck together, so the
+	-- number on screen always belongs to the scenery on screen
+	local kitOn = false
+	-- a deeper dive takes longer, so every zone on the way down gets its moment on screen
+	local descendSeconds = T.timing.descend
+	if kitReady then
+		local okZone, zoneIndex = pcall(OceanDive.ZoneAt, math.max(0, depth))
+		if okZone and type(zoneIndex) == "number" then
+			descendSeconds = math.clamp(1.2 + 0.75 * zoneIndex, T.timing.descend, 10.5)
+		end
+	end
+	local lastZoneShown = nil
+	local function drawDepth(meters, _index, name, fraction)
+		if _index ~= lastZoneShown then
+			lastZoneShown = _index
+			trace("depth zone", _index, name, meters)
+		end
+		local r = getResult()
+		local f = math.clamp(tonumber(fraction) or 0, 0, 1)
+		if r and r.perfect and not stamped and f >= 0.4 then
+			stamped = true
+			safe("hud.divePerfect", HUD.divePerfect, T.meter.perfectLuck)
+		end
+		-- the luck number climbs with the dive and lands on the luck this lift is rolled with (the
+		-- server's own number once the result is in; the Perfect stamp bumps it), in the colour of the
+		-- zone being passed. The climb is the show: the roll uses the number it lands on.
+		local accent = nil
+		local row = type(OceanDive.Zones) == "table" and OceanDive.Zones[_index] or nil
+		if row and type(row.accent) == "string" then
+			local okColor, color = pcall(Color3.fromHex, row.accent)
+			if okColor then
+				accent = color:Lerp(WHITE, 0.3)
+			end
+		end
+		local goal = liftLuck
+		local rolled = r and tonumber(r.luck)
+		if rolled then
+			goal = (r.perfect and not boostedRun) and rolled / T.meter.perfectLuck or rolled
+		end
+		if stamped then
+			goal = goal * T.meter.perfectLuck
+		end
+		goal = math.max(1, goal)
+		HUD.diveSet(meters, 1 + (goal - 1) * f, name, accent, true)
+	end
+	-- First Bite for this lift (see the top of the file). `bite` belongs to this run only.
+	local bite = { wanted = false, started = false, done = false }
+	local function startBite(r)
+		if bite.started or not alive() or type(r) ~= "table" then
+			return
+		end
+		firstBiteSeen = true
+		bite.started = true
+		local sfxWas = Sfx.enabled
+		Sfx.enabled = false -- the shot has its own soundtrack; the dive's own cues stay quiet under it
+		local function finish(reason)
+			if bite.done then
+				return
+			end
+			bite.done = true
+			Sfx.enabled = sfxWas
+			trace("first bite", reason)
+		end
+		local ok, handle = pcall(FirstBite.Play, {
+			Name = r.name,
+			Rarity = r.tierName or "Legendary",
+			Income = money(r.rate) .. "/s",
+			IsNew = r.isNew == true,
+			DepthText = commas(r.depth) .. " m",
+			Biome = r.zoneName or "Atlantis",
+			SoundId = FIRST_BITE_SOUND,
+			OnFinished = finish,
+		})
+		if ok and handle then
+			biteHandle = handle
+			trace("first bite", "playing")
+		else
+			warn("[Ocean] First Bite could not play; showing the normal result: " .. tostring(handle))
+			finish("error")
+		end
+	end
+	local function startUnderwater(lead)
+		if not kitReady or not ReplicatedStorage:FindFirstChild("OceanStages") then
+			return false
+		end
+		stopUnderwater()
+		local r = getResult()
+		local shotDepth = math.max(0, (r and tonumber(r.depth)) or depth)
+		local okZone, zoneIndex = pcall(OceanDive.ZoneAt, shotDepth)
+		local first = okZone and visitedZones[zoneIndex] ~= true
+		if okZone then
+			visitedZones[zoneIndex] = true
+		end
+		local approach = T.timing.approach[(r and r.tier) or 1] or T.timing.approach[1]
+		bite.wanted = firstBiteWanted(r, quick)
+		-- the food in the cage: what the server says this lift used, once it has said so
+		local shotFood = food
+		if r then
+			shotFood = foodRow(r.baitId)
+		end
+		local options = {
+			bait = shotFood,
+			creatureId = r and r.speciesId or nil,
+			-- rarer, bigger and mutated creatures get a bigger entrance
+			tier = r and r.tier or nil,
+			size = r and r.size or nil,
+			mutation = r and r.mutation or nil,
+			firstVisit = first,
+			seconds = (quick and 0.5 or descendSeconds) + (lead or 0),
+			hold = math.min(8, approach + T.timing.form + 0.4),
+			approach = quick and 0 or approach,
+			form = T.timing.form,
+			keepOpen = true,
+			reducedMotion = CameraRig.reducedMotion == true,
+			silent = Sfx.enabled == false,
+			hud = false,
+			hideControls = true,
+			displayOrder = 5, -- under the HUD (OceanHUD is 10), over the world
+			onProgress = drawDepth,
+		}
+		if bite.wanted then
+			-- the encounter replaces the cage scene: no creature in the depth view (nothing may preview
+			-- the answer), no hold, and the natural landing starts the shot for THIS lift only
+			options.creatureId, options.tier, options.size, options.mutation = nil, nil, nil, nil
+			options.hold, options.approach = 0, 0
+			options.onLanded = function()
+				startBite(r)
+			end
+		end
+		local ok, cancel = pcall(OceanDive.Play, shotDepth, options)
+		if ok and type(cancel) == "function" then
+			diveCancel = cancel
+			return true
+		end
+		bite.wanted = false
+		warn("[Ocean] the depth view could not start; using the built-in dive: " .. tostring(cancel))
+		return false
+	end
+
+	safe("hud.diveBegin", HUD.diveBegin)
+	-- GOING UNDER: the bubble sheet rises over the splash first, and only once the screen is covered
+	-- does the camera cut below the surface. The underwater view starts under the sheet as well, so
+	-- when the sheet lifts the chain is already sinking through the water (no pop, no empty frame).
+	local plungeWipe = quick and 0.5 or 0.7
+	local wipeOwned = true
+	local kitTried = false
+	safe("hud.wipe", HUD.wipe, plungeWipe)
+	do
+		local t0 = os.clock()
+		local cover = plungeWipe * (CameraRig.reducedMotion == true and 0.5 or 0.36)
+		while alive() and os.clock() - t0 < cover do
+			RunService.RenderStepped:Wait()
+		end
+	end
+	if not alive() then
+		return
+	end
+	local cube = DiveShow.run({
+		depth = depth,
+		descendSeconds = descendSeconds,
+		depthLuck = depthLuck,
+		bait = (early and foodRow(early.baitId)) or (not early and food) or nil,
+		perfect = (early and early.perfect) or perfectGuess,
+		quick = quick,
+		size = early and early.size or nil,
+		mutation = early and early.mutation or nil,
+		getResult = getResult,
+		resultTimeout = 6,
+		hooks = {
+			onWipe = function(seconds)
+				if wipeOwned then
+					wipeOwned = false -- the plunge wipe above already covers this cut
+					return
+				end
+				safe("hud.wipe", HUD.wipe, seconds)
+			end,
+			onDepth = function(depthNow, luckNow, zoneName)
+				if kitOn then
+					return -- the kit view's own callback drives the meter
+				end
+				local r = getResult()
+				local mult = liftLuck
+				if r and r.perfect then
+					if not stamped and depthNow >= depth * 0.4 then
+						stamped = true
+						safe("hud.divePerfect", HUD.divePerfect, T.meter.perfectLuck)
+					end
+					if stamped then
+						mult = mult * T.meter.perfectLuck
+					end
+				end
+				local frac = depth > 0 and math.clamp(depthNow / depth, 0, 1) or 1
+				HUD.diveSet(depthNow, 1 + (math.max(1, mult) - 1) * frac, zoneName, nil, true)
+			end,
+			onGate = function(kind, zone)
+				safe("hud.diveGate", HUD.diveGate, kind, zone and zone.name or "")
+			end,
+			onPhase = function(name)
+				trace("dive phase", name)
+				if name == "cross" and not kitTried then
+					-- under the sheet: the view gets the cross time as extra descent, so both land together
+					kitTried = true
+					kitOn = startUnderwater(quick and 0.2 or T.timing.cross)
+					trace("depth view", kitOn)
+				end
+				if name == "descend" and not kitTried then
+					kitTried = true
+					kitOn = startUnderwater()
+					trace("depth view", kitOn)
+				end
+				if name == "form" and not formAt then
+					formAt = os.clock()
+				end
+				if name == "approach" and not shownOddsBegin then
+					shownOddsBegin = true
+					local r = getResult()
+					if bite.wanted and not bite.started then
+						-- the depth view's landing normally starts the encounter; this is the safety net
+						task.delay(0.6, function()
+							if alive() and not bite.started then
+								startBite(getResult())
+							end
+						end)
+					end
+					if r and kitOn and not bite.wanted then
+						-- a result that landed during the descent: bind the catch to the running shot
+						pcall(OceanDive.SetCatch, r.speciesId, T.timing.approach[r.tier or 1] or T.timing.approach[1], T.timing.form, { tier = r.tier, size = r.size, mutation = r.mutation })
+					end
+					if r then
+						if r.perfect and not stamped then
+							stamped = true
+							safe("hud.divePerfect", HUD.divePerfect, T.meter.perfectLuck)
+						end
+						safe("hud.diveSet", HUD.diveSet, r.depth, r.luck, Config.zoneForDepth(r.depth).name, nil, true)
+					end
+					task.delay(0.25, function()
+						if alive() then
+							safe("hud.diveEnd", HUD.diveEnd)
+							if not bite.wanted then
+								safe("hud.oddsBegin", HUD.oddsBegin)
+							end
+						end
+					end)
+				end
+			end,
+			onOdds = function(n, isFinal)
+				if bite.wanted then
+					return -- the encounter shows the name, rarity and income itself: no second reveal
+				end
+				local r = getResult()
+				safe("hud.oddsSet", HUD.oddsSet, n, isFinal, r and r.tier or 1)
+			end,
+			onLetters = function(fraction)
+				local r = getResult()
+				if r and not bite.wanted then
+					if kitOn and fraction < 1 then
+						-- anonymous catch: only dashes until the creature takes the bait in the cage,
+						-- then the name spells itself out during the reveal
+						if formAt then
+							fraction = math.clamp((os.clock() - formAt) / math.max(0.2, T.timing.form * 0.8), 0, 1)
+						else
+							fraction = 0
+						end
+					end
+					HUD.lettersSet(r.name, fraction)
+				end
+			end,
+			onLock = function()
+				safe("hud.flash", HUD.flash, AQUA, 0.22)
+			end,
+		},
+	})
+	if not alive() then
+		stopUnderwater()
+		return
+	end
+	local result = getResult()
+	trace("dive done", "cube:", cube ~= nil, "result:", result ~= nil)
+	if not cube or not result then
+		warn("[Ocean] the dive did not complete; reconciling with the server")
+		cancelAll("timeout")
+		return
+	end
+	if bite.started and not bite.done then
+		-- the encounter runs to its end (or to the player's Skip) before the cube comes up
+		local t0 = os.clock()
+		while alive() and not bite.done and os.clock() - t0 < 14 do
+			RunService.RenderStepped:Wait()
+		end
+		if not alive() then
+			stopUnderwater()
+			return
+		end
+	end
+	-- the wipe below covers the cut from the depth view back to the dock
+	task.delay(0.14, stopUnderwater)
+	S.cube = cube
+	S.activeResult = result
+
+	safe("hud.diveEnd", HUD.diveEnd)
+	safe("hud.wipe", HUD.wipe, 0.3)
+	do
+		-- keep the fish alive under the wipe until the dock takes the cube over
+		local t0 = os.clock()
+		while alive() and os.clock() - t0 < 0.12 do
+			local dt = RunService.RenderStepped:Wait()
+			pcall(function()
+				cube:step(dt)
+			end)
+		end
+	end
+	if not alive() then
+		return
+	end
+	task.spawn(function()
+		-- the stage can go once the camera has cut back to the dock
+		task.wait(0.2)
+		safe("dive.exit", DiveShow.exit)
+	end)
+	DockShow.breach(cube, {
+		speciesId = result.speciesId,
+		tier = result.tier,
+		perfect = result.perfect,
+		first = result.first,
+		quick = result.quick,
+		size = result.size,
+		mutation = result.mutation,
+	})
+	if not alive() then
+		return
+	end
+
+	-- the reveal
+	trace("reveal", result.name, result.tierName, result.size or "", result.mutation or "", "1 in", result.oneIn, "luck", result.luck, "perfect", result.perfect, "+" .. money(result.rate) .. "/s")
+	safe("hud.oddsEnd", HUD.oddsEnd)
+	safe("hud.setMode", HUD.setMode, "Decision")
+	safe("hud.revealCard", HUD.revealCard, {
+		name = result.name,
+		tierName = result.tierName,
+		tier = result.tier,
+		rate = result.rate,
+		isNew = result.isNew,
+		perfect = result.perfect,
+		oneIn = result.oneIn,
+		speciesId = result.speciesId,
+		zoneName = result.zoneName,
+		size = result.size,
+		mutation = result.mutation,
+		baitId = result.baitId,
+		portionsLeft = result.portionsLeft,
+		auto = result.auto,
+		boosted = result.boosted,
+	})
+	if (tonumber(result.strengthAfter) or 0) > (tonumber(result.strengthBefore) or 0) then
+		safe("hud.strengthPop", HUD.strengthPop, result.strengthAfter, result.strengthAfter - result.strengthBefore)
+	end
+	if result.isNew and not result.quick then
+		task.wait(T.timing.discoveryHold)
+		if not alive() then
+			return
+		end
+	end
+
+	if result.autoDock then
+		task.wait(0.55)
+		if not alive() then
+			return
+		end
+		resolveDecision(myRun, "Dock", result.autoDock)
+		return
+	end
+
+	S.mode = "Decision"
+	safe("hud.decisionShow", HUD.decisionShow, result, S.snapshot)
+
+	-- AUTO lift decides by itself: dock into a free slot, else swap out the weakest unpinned
+	-- creature when the new one earns more, else release
+	if S.auto then
+		task.delay(1.1, function()
+			if not S.auto or S.runId ~= myRun or S.mode ~= "Decision" or S.activeResult ~= result then
+				return
+			end
+			local slots = (S.snapshot and S.snapshot.slots) or {}
+			local free, weakest, weakestRate = nil, nil, nil
+			for i = 1, #slots do
+				local slot = slots[i]
+				if not slot then
+					free = free or i
+				elseif not slot.pinned and (weakestRate == nil or cashLess(slot.rate, weakestRate)) then
+					weakest, weakestRate = i, slot.rate
+				end
+			end
+			local decide = HUD.callbacks and HUD.callbacks.decision
+			if type(decide) ~= "function" then
+				return
+			end
+			if free then
+				decide("Dock", free)
+			elseif weakest and cashLess(weakestRate, result.rate) then
+				decide("Swap", weakest)
+			else
+				decide("Release", nil)
+			end
+		end)
+	end
+end
+
+local function startShow(seq, heldMs, perfectGuess, chargeAlpha)
+	S.runId = S.runId + 1
+	local myRun = S.runId
+	task.spawn(function()
+		local ok, err = xpcall(function()
+			runShow(myRun, seq, heldMs, perfectGuess, chargeAlpha)
+		end, debug.traceback)
+		if not ok then
+			warn("[Ocean] presentation failed, restoring: " .. tostring(err))
+			if S.runId == myRun then
+				cancelAll("error")
+			end
+		end
+	end)
+end
+
+----------------------------------------------------------------------------------------
+-- hold / release
+----------------------------------------------------------------------------------------
+local function canBegin()
+	if S.mode ~= "Idle" or typing() or not isAlive() or shopOpen() then
+		return false
+	end
+	local snap = S.snapshot
+	if not snap or snap.pending or snap.state ~= "Idle" then
+		return false
+	end
+	return nearStation()
+end
+
+local function beginHold(source, input, boosted, auto)
+	if not canBegin() then
+		return false
+	end
+	S.seq = S.seq + 1
+	S.mode = "Charging"
+	S.holdSource = source
+	S.holdInput = input
+	S.chargeStart = os.clock()
+	-- a 100x Luck Slam is asked for ONLY by its own button; the server checks the balance and spends
+	-- exactly one charge when the catch is saved
+	S.boostedSeq = boosted and S.seq or nil
+	-- an AUTO lift says so: it uses the plain base luck and never food or Royal Feast
+	S.autoSeq = (auto and not boosted) and S.seq or nil
+	if boosted then
+		fire("Begin", S.seq, { boosted = true })
+	elseif auto then
+		fire("Begin", S.seq, { auto = true })
+	else
+		fire("Begin", S.seq)
+	end
+	trace("hold begin", source, "seq", S.seq, boosted and "100x" or "")
+	CameraRig.begin()
+	local ok = safe("dock.beginCharge", DockShow.beginCharge)
+	if not ok then
+		cancelAll("error")
+		return false
+	end
+	safe("hud.setMode", HUD.setMode, "Charging")
+	safe("hud.meterBegin", HUD.meterBegin, S.chargeStart)
+	Sfx.play("charge")
+	return true
+end
+
+local function release()
+	if S.mode ~= "Charging" then
+		return
+	end
+	local heldMs = math.clamp(math.floor((os.clock() - S.chargeStart) * 1000 + 0.5), 0, METER_MAX_MS)
+	local perfectGuess = CatchMath.isPerfect(heldMs)
+	if S.boostedSeq == S.seq then
+		perfectGuess = false -- a 100x Luck Slam has no Perfect
+	end
+	local grade = "Good"
+	if perfectGuess then
+		grade = "Perfect"
+	elseif heldMs < 180 then
+		grade = "Tap"
+	end
+	local seq = S.seq
+	fire("Release", seq, heldMs, S.wantQuick)
+	S.mode = "Show"
+	S.holdSource = nil
+	S.holdInput = nil
+	safe("hud.meterEnd", HUD.meterEnd, heldMs, grade)
+	safe("hud.setMode", HUD.setMode, "Show")
+	startShow(seq, heldMs, perfectGuess, meterAt(heldMs))
+end
+
+local function endHold(source)
+	if S.mode == "Charging" and S.holdSource == source then
+		release()
+	end
+end
+
+-- A click (M1), a tap or the trigger stops the meter: that is the release. E / the LIFT button only
+-- start it. AUTO lifts and 100x slams stop themselves.
+local function stopMeter()
+	if S.mode ~= "Charging" or S.holdSource == "auto" or S.holdSource == "boosted" then
+		return false
+	end
+	if os.clock() - S.chargeStart < STOP_GUARD then
+		return false
+	end
+	release()
+	return true
+end
+
+-- charge updater: the bar on the rig follows the marker; nobody clicking ends the lift at the limit
+RunService.RenderStepped:Connect(function()
+	if S.mode ~= "Charging" then
+		return
+	end
+	local ms = (os.clock() - S.chargeStart) * 1000
+	if ms >= METER_MAX_MS then
+		DockShow.setCharge(meterAt(METER_MAX_MS))
+		release()
+		return
+	end
+	DockShow.setCharge(meterAt(ms))
+end)
+
+----------------------------------------------------------------------------------------
+-- training
+----------------------------------------------------------------------------------------
+local function canTrain()
+	local snap = S.snapshot
+	return S.mode == "Idle"
+		and snap ~= nil
+		and snap.firstDockDone == true
+		and snap.state == "Idle"
+		and not snap.pending
+		and isAlive()
+		and nearBench()
+		and not typing()
+end
+
+-- AFK pull-ups. Train (button / E / gamepad X) near the rig hops the avatar onto the bar and it
+-- keeps doing reps by itself. Train again, any movement key, or jumping lets go.
+local function trainGain()
+	local snap = S.snapshot
+	return (snap and snap.rig and snap.rig.gain) or T.training.gain
+end
+
+local function leaveTraining()
+	S.training = false
+	safe("hud.setAutoTrain", HUD.setAutoTrain, false)
+	S.trainSource = nil
+	if S.mode == "Training" then
+		safe("camera.finish", CameraRig.finish)
+		setIdle()
+	end
+end
+
+local function stopTrain()
+	if not S.training then
+		return
+	end
+	S.training = false
+	safe("hud.setAutoTrain", HUD.setAutoTrain, false)
+	safe("train.finish", TrainShow.finish)
+	-- TrainShow hands the avatar back through hooks.onDone; this is only the safety net
+	task.delay(2.5, function()
+		if S.mode == "Training" and not S.training then
+			safe("train.cancel", TrainShow.cancel)
+			leaveTraining()
+		end
+	end)
+end
+
+-- MANUAL GYM (the owner's Gym-Fix kit). The server times every rep (one per 1.5 s while the hold
+-- lasts) and owns every gain; the kit's own panel (ScreenGui OceanGym, shown only at your pull-up
+-- bar) holds the Hold-to-train button and the Upgrade / Confirm dialog and talks to the server
+-- through the GymAction remote. This file only plays the pull-up animation while the server says
+-- training is active.
+local function startTrain()
+	if S.training or S.mode ~= "Idle" or not isAlive() then
+		return false
+	end
+	CameraRig.begin()
+	local started = false
+	safe("train.begin", function()
+		started = TrainShow.begin() == true
+	end)
+	if not started then
+		CameraRig.finish()
+		return false
+	end
+	S.training = true
+	S.mode = "Training"
+	fxSound("pull_start", 0.6)
+	trace("training begin", "gain", trainGain())
+	safe("train.rep", TrainShow.rep, trainGain()) -- the rep the server is timing now
+	return true
+end
+
+local playerGui = player:WaitForChild("PlayerGui")
+local gymOpenNow = nil
+local function gymShow(open)
+	open = open == true
+	local gui = playerGui:FindFirstChild("OceanGym")
+	if gui and gui.Enabled ~= open then
+		gui.Enabled = open -- closing it also stops a hold and dismisses its dialog (the kit does that)
+	end
+	if gymOpenNow ~= open then
+		gymOpenNow = open
+		if type(HUD.setGymOpen) == "function" then
+			safe("hud.setGymOpen", HUD.setGymOpen, open)
+		end
+	end
+end
+task.spawn(function()
+	local gymRemote = ReplicatedStorage:WaitForChild("GymAction", 20)
+	if not gymRemote then
+		return -- an older server without the manual gym
+	end
+	local wasActive = false
+	gymRemote.OnClientEvent:Connect(function(state)
+		if type(state) ~= "table" then
+			return
+		end
+		local active = state.active == true
+		if active and not wasActive then
+			startTrain()
+		elseif not active and wasActive then
+			stopTrain()
+		end
+		wasActive = active
+	end)
+end)
+
+----------------------------------------------------------------------------------------
+-- HUD wiring
+----------------------------------------------------------------------------------------
+HUD.init()
+
+HUD.callbacks = HUD.callbacks or {}
+HUD.callbacks.holdBegan = function()
+	beginHold("button", nil)
+end
+HUD.callbacks.holdEnded = function()
+	-- letting go of E or the LIFT button no longer releases: a click in the green does
+end
+HUD.callbacks.trainBegan = function()
+	-- training starts from the gym panel's Hold button (or holding E while it is open)
+end
+HUD.callbacks.trainEnded = function() end
+HUD.callbacks.decision = function(choice, slotIndex)
+	if S.mode ~= "Decision" or not S.activeResult then
+		return
+	end
+	if choice ~= "Dock" and choice ~= "Swap" and choice ~= "Release" then
+		return
+	end
+	local myRun = S.runId
+	S.mode = "Show"
+	task.spawn(function()
+		local ok, err = xpcall(function()
+			resolveDecision(myRun, choice, slotIndex)
+		end, debug.traceback)
+		if not ok then
+			warn("[Ocean] decision presentation failed, restoring: " .. tostring(err))
+			if S.runId == myRun then
+				cancelAll("error")
+			end
+		end
+	end)
+end
+HUD.callbacks.pin = function(slotIndex, pinned)
+	fire("Pin", slotIndex, pinned)
+end
+HUD.callbacks.setQuick = function(on)
+	S.wantQuick = on == true
+end
+HUD.callbacks.setReducedMotion = function(on)
+	baitCall("setReducedMotion", on == true)
+	CameraRig.reducedMotion = on == true
+	shopCall("setReducedMotion", on == true)
+end
+HUD.callbacks.preview = function(action, value)
+	if not S.studio then
+		return
+	end
+	if action == "autoTap" or action == "autoPerfect" then
+		if beginHold("auto", nil) then
+			local hold = action == "autoPerfect" and (T.meter.perfectFrom and METER_MS / 1000 or 1.0) or 0.06
+			task.delay(hold, function()
+				endHold("auto")
+			end)
+		end
+		return
+	end
+	local ev = Remotes.find("Preview")
+	if ev then
+		ev:FireServer(action, value)
+	end
+end
+HUD.callbacks.shop = function(action, index)
+	fire("Shop", action, index)
+end
+
+-- LUCKY SHOP: the Shop button opens the owner's shop screen. Everything in it is decided by the
+-- server (offers, prices, grants); this file only routes messages and starts a 100x Luck Slam.
+local function boostedSlam()
+	local snap = S.snapshot
+	local lucky = snap and snap.lucky
+	if type(lucky) ~= "table" or (tonumber(lucky.charges) or 0) < 1 or lucky.eligible == false then
+		return
+	end
+	if S.auto and HUD.callbacks.setAuto then
+		HUD.callbacks.setAuto(false)
+	end
+	shopCall("close")
+	if beginHold("boosted", nil, true) then
+		task.delay(0.5, function()
+			endHold("boosted")
+		end)
+	end
+end
+if shopReady then
+	safe("shop.init", LuckyShop.init, { fire = fire, HUD = HUD })
+	LuckyShop.callbacks = type(LuckyShop.callbacks) == "table" and LuckyShop.callbacks or {}
+	LuckyShop.callbacks.boostedSlam = boostedSlam
+	LuckyShop.callbacks.goToDock = function()
+		shopCall("close")
+		if not nearStation() then
+			local char = character()
+			local hum = char and char:FindFirstChildOfClass("Humanoid")
+			if hum and S.mode == "Idle" then
+				hum:MoveTo(pierPoint(L.feetMarker))
+			end
+			safe("hud.toast", HUD.toast, "Walk to the bar, then press 100x SLAM!")
+		end
+	end
+	HUD.callbacks.openShop = function(tab)
+		if S.mode == "Idle" or S.mode == "Training" then
+			shopCall("open", type(tab) == "string" and tab or nil)
+		end
+	end
+end
+-- BAIT SHOP: cash food for the chain. The module talks to the server itself; this file opens it
+-- (the stall, the chip under the LIFT button, the Lucky Shop's card) and hands it snapshots.
+local function openBait(tab)
+	if not baitReady or S.mode ~= "Idle" then
+		return
+	end
+	if HUD.isPanelOpen and HUD.isPanelOpen() and HUD.closePanel then
+		safe("hud.closePanel", HUD.closePanel)
+	end
+	shopCall("close")
+	baitCall("open", type(tab) == "string" and tab or nil)
+end
+if baitReady then
+	safe("bait.init", BaitShop.init, {
+		remotes = Remotes,
+		fire = fire,
+		money = money,
+		sfx = Sfx,
+		reducedMotion = CameraRig.reducedMotion == true,
+	})
+	HUD.callbacks.openBait = openBait
+	if shopReady then
+		LuckyShop.callbacks.openBait = openBait
+	end
+end
+-- your pier's bait stall (its counter carries the tag BaitStall)
+local STALL_RADIUS = 12
+local function nearStall()
+	local root = rootPart()
+	if not root then
+		return false
+	end
+	for _, part in ipairs(CollectionService:GetTagged("BaitStall")) do
+		if part:IsA("BasePart") and part:IsDescendantOf(workspace) and flatDistance(root.Position, part.Position) <= STALL_RADIUS then
+			return true
+		end
+	end
+	return false
+end
+HUD.callbacks.zone = function(index)
+	fire("Zone", "set", index)
+end
+HUD.callbacks.setAutoTrain = function(_on)
+	-- no AFK pull-ups any more: a rep needs the hold (the server stops on release)
+	safe("hud.setAutoTrain", HUD.setAutoTrain, false)
+end
+
+-- AUTO lift: hands-free ordinary lifts for as long as the tile is on and the player stays at
+-- the station. A manual hold (the HUD reports it through setAuto(false)) turns it off.
+local autoLoop = false
+HUD.callbacks.setAuto = function(on)
+	if on == true then
+		-- AUTO lift belongs to the Auto Lift pass (the server says who owns it)
+		local passes = S.snapshot and S.snapshot.passes
+		if type(passes) == "table" and passes.sweep ~= true then
+			S.auto = false
+			safe("hud.setAuto", HUD.setAuto, false)
+			if shopReady then
+				shopCall("open", "passes")
+			end
+			safe("hud.toast", HUD.toast, "AUTO lift needs the Auto Lift pass")
+			return
+		end
+	end
+	S.auto = on == true
+	safe("hud.setAuto", HUD.setAuto, S.auto)
+	if not S.auto or autoLoop then
+		return
+	end
+	autoLoop = true
+	task.spawn(function()
+		while S.auto do
+			if S.mode == "Idle" and not S.training and canBegin() and not (HUD.isPanelOpen and HUD.isPanelOpen()) and not shopOpen() then
+				if beginHold("auto", nil, false, true) then
+					task.wait(0.45)
+					endHold("auto")
+				end
+			end
+			task.wait(0.25)
+		end
+		autoLoop = false
+	end)
+end
+HUD.callbacks.openJournal = function()
+	local snap = S.snapshot
+	if not snap then
+		return
+	end
+	local luck = type(snap.luck) == "table" and snap.luck or {}
+	local normal = tonumber(luck.normal) or tonumber(snap.pearl) or 1
+	local perfect = tonumber(luck.perfect) or normal * T.meter.perfectLuck
+	safe("hud.showJournal", HUD.showJournal, snap, normal, perfect)
+end
+
+DockShow.hooks = DockShow.hooks or {}
+DockShow.hooks.onImpact = function()
+	safe("hud.flash", HUD.flash, WHITE, 0.09)
+	-- every slam level has its own impact effect and sound (the owner's TidefitFX)
+	if type(FX) == "table" and type(FX.Slam) == "function" and DockShow.contactCFrame then
+		safe("fx.slam", function()
+			local level = math.clamp(math.floor(tonumber(DockShow.slamLevel and DockShow.slamLevel()) or 1), 1, 15)
+			local scale = tonumber(DockShow.barScale and DockShow.barScale()) or 1
+			FX.Slam(level, DockShow.contactCFrame(), scale, CameraRig.reducedMotion == true, SoundService)
+		end)
+	end
+end
+DockShow.hooks.onWipe = function(seconds)
+	safe("hud.wipe", HUD.wipe, seconds)
+end
+DockShow.hooks.onBreach = function()
+	safe("hud.flash", HUD.flash, AQUA, 0.16)
+end
+
+task.spawn(function()
+	safe("dock.init", DockShow.init)
+end)
+
+safe("train.init", TrainShow.init)
+TrainShow.hooks = TrainShow.hooks or {}
+TrainShow.hooks.onRepTop = function()
+	if type(FX) == "table" and type(FX.Pull) == "function" and TrainShow.floorCFrame then
+		safe("fx.pull", function()
+			local level = math.clamp(math.floor(tonumber(TrainShow.stationLevel and TrainShow.stationLevel()) or 1), 1, 15)
+			FX.Pull(level, TrainShow.floorCFrame(), 1, CameraRig.reducedMotion == true, SoundService)
+		end)
+	end
+end
+TrainShow.hooks.onDone = function()
+	trace("training done")
+	leaveTraining()
+end
+
+task.spawn(function()
+	safe("ambience.start", Ambience.start)
+end)
+
+-- equipment glow, and warm the equipment textures so a level-up never shows grey meshes
+if type(EquipView) == "table" and type(EquipView.start) == "function" then
+	task.spawn(function()
+		safe("equipview.start", EquipView.start)
+	end)
+end
+task.spawn(function()
+	local assets = ReplicatedStorage:WaitForChild("OceanAssets", 10)
+	if not assets then
+		return
+	end
+	local list = {}
+	for _, name in ipairs({ "Slam", "Pull" }) do
+		local folder = assets:FindFirstChild(name)
+		if folder then
+			table.insert(list, folder)
+		end
+	end
+	if #list > 0 then
+		pcall(function()
+			game:GetService("ContentProvider"):PreloadAsync(list)
+		end)
+	end
+end)
+
+----------------------------------------------------------------------------------------
+-- other inputs: left mouse in lift mode, gamepad RT, secondary action for training
+----------------------------------------------------------------------------------------
+local MOVE_KEYS = {
+	[Enum.KeyCode.W] = true,
+	[Enum.KeyCode.A] = true,
+	[Enum.KeyCode.S] = true,
+	[Enum.KeyCode.D] = true,
+	[Enum.KeyCode.Up] = true,
+	[Enum.KeyCode.Down] = true,
+	[Enum.KeyCode.Left] = true,
+	[Enum.KeyCode.Right] = true,
+	[Enum.KeyCode.Space] = true,
+	[Enum.KeyCode.ButtonA] = true,
+}
+
+UserInputService.InputBegan:Connect(function(input, processed)
+	if typing() then
+		return
+	end
+	if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+		-- the click that stops the meter (anywhere on the screen, a HUD button included)
+		stopMeter()
+	elseif input.KeyCode == Enum.KeyCode.ButtonR2 then
+		if S.mode == "Charging" then
+			stopMeter()
+		else
+			beginHold("pad", input)
+		end
+	elseif input.KeyCode == Enum.KeyCode.E or input.KeyCode == Enum.KeyCode.ButtonX then
+		-- E at the bait stall opens the Bait Shop (never at the bar or the pull-up bar: E lifts / trains there)
+		if not processed and baitReady and S.mode == "Idle" and not shopOpen() and not nearStation() and not nearBench() and nearStall() then
+			openBait()
+		end
+	elseif input.KeyCode == Enum.KeyCode.B then
+		-- B opens the Lucky Shop (the shop closes itself on B or Escape)
+		if not processed and shopReady and not shopOpen() and os.clock() - shopSeenOpenAt > 0.35 and (S.mode == "Idle" or S.mode == "Training") then
+			-- a beat later, so the shop's own B handler (which closes it) has already run for this press
+			task.delay(0.05, function()
+				if not shopOpen() and (S.mode == "Idle" or S.mode == "Training") then
+					shopCall("open")
+				end
+			end)
+		end
+	end
+end)
+
+
+UserInputService.WindowFocusReleased:Connect(function()
+	if S.mode == "Charging" then
+		cancelAll("focus")
+	end
+end)
+
+----------------------------------------------------------------------------------------
+-- server messages
+----------------------------------------------------------------------------------------
+-- A pending catch with no presentation running (lost packet, respawn, error): show the
+-- decision without the cutscene so the reward is never lost.
+local function reconcilePending()
+	local snap = S.snapshot
+	if not snap or not snap.pending or S.mode ~= "Idle" then
+		return
+	end
+	local result = snap.pending
+	S.results[result.seq] = result
+	S.activeResult = result
+	S.cube = nil
+	S.recovering = true
+	if result.autoDock then
+		sendDecision(result.catchId, "Dock", result.autoDock)
+		S.activeResult = nil
+		S.recovering = false
+		return
+	end
+	S.mode = "Decision"
+	safe("hud.setMode", HUD.setMode, "Decision")
+	safe("hud.revealCard", HUD.revealCard, {
+		name = result.name,
+		tierName = result.tierName,
+		tier = result.tier,
+		rate = result.rate,
+		isNew = result.isNew,
+		perfect = result.perfect,
+		oneIn = result.oneIn,
+		speciesId = result.speciesId,
+		size = result.size,
+		mutation = result.mutation,
+		baitId = result.baitId,
+		portionsLeft = result.portionsLeft,
+		auto = result.auto,
+		boosted = result.boosted,
+	})
+	safe("hud.decisionShow", HUD.decisionShow, result, snap)
+end
+
+remote.Result.OnClientEvent:Connect(function(result)
+	if type(result) ~= "table" or type(result.seq) ~= "number" then
+		return
+	end
+	S.results[result.seq] = result
+	if result.boosted == true then
+		trace("100x slam result", "luck", result.luck, "charges left", result.chargesAfter)
+		shopCall("onResult", result)
+	end
+	-- keep the table small
+	for seq in pairs(S.results) do
+		if seq < result.seq - 4 then
+			S.results[seq] = nil
+		end
+	end
+end)
+
+remote.Snapshot.OnClientEvent:Connect(function(snap)
+	if type(snap) ~= "table" then
+		return
+	end
+	S.snapshot = snap
+	if snap.studio and not S.studio then
+		S.studio = true
+		safe("hud.setStudio", HUD.setStudio, true)
+		-- Studio only (the Preview remote does not exist on live servers): start with maxed stats
+		-- while ReplicatedStorage.Ocean has the attribute StudioMaxStats = true
+		if Ocean:GetAttribute("StudioMaxStats") == true then
+			task.spawn(function()
+				local ev = Remotes.find("Preview")
+				if ev then
+					ev:FireServer("strength", 1600000)
+					task.wait(0.25)
+					ev:FireServer("station", 15)
+					task.wait(0.25)
+					if type(snap.coins) == "string" then
+						-- the big-cash server: enough for every chain link and Cosmic rank, and the full chain
+						ev:FireServer("coins", "1" .. string.rep("0", 42))
+					else
+						ev:FireServer("coins", 1000000000)
+					end
+				end
+			end)
+		end
+	end
+	safe("hud.setSnapshot", HUD.setSnapshot, snap)
+	shopCall("setSnapshot", snap)
+	baitCall("setSnapshot", snap)
+	if type(DockShow.setBait) == "function" then
+		-- the equipped food hangs on the chain at the dock
+		safe("dock.setBait", DockShow.setBait, foodRow(equippedFood(snap)))
+	end
+	if S.mode == "Idle" then
+		if snap.pending then
+			-- give a just-started show a moment to claim it
+			task.delay(0.6, reconcilePending)
+		end
+	elseif S.mode == "Decision" and S.recovering and not snap.pending then
+		hideShowWidgets()
+		setIdle()
+	elseif S.mode == "Decision" and not S.recovering and not snap.pending and S.activeResult then
+		-- the server resolved it for us (timeout): put everything away
+		cancelAll("quiet")
+	end
+end)
+
+-- the server's answer to an offer request (what you get, the odds, the live price)
+do
+	local offerEvent = remote.ShopOffer or Remotes.find("ShopOffer")
+	if offerEvent then
+		offerEvent.OnClientEvent:Connect(function(key, offer)
+			shopCall("onOffer", key, type(offer) == "table" and offer or nil)
+		end)
+	end
+end
+
+remote.Notice.OnClientEvent:Connect(function(kind, data)
+	data = type(data) == "table" and data or {}
+	shopCall("onNotice", kind, data)
+	baitCall("notice", kind, data)
+	if kind == "Granted" then
+		trace("granted", data.kind, data.key, data.count, data.charges, data.coins)
+		if data.kind == "cash" and not shopOpen() then
+			safe("hud.toast", HUD.toast, "+" .. money(data.coins))
+			Sfx.play("coin")
+		end
+		return
+	elseif kind == "SaveWarning" then
+		safe("hud.toast", HUD.toast, "Saving is having trouble. Your progress may not be kept")
+		return
+	end
+	if kind == "Trained" then
+		-- a rep the server just completed: the gain pops over the bar and the next rep starts
+		safe("hud.strengthPop", HUD.strengthPop, data.strength, data.gain or T.training.gain)
+		safe("hud.worldPop", HUD.worldPop, pierPoint(L.pullup.barCenter) + Vector3.new(0, 1.6, 0), "+" .. tostring(data.gain or trainGain()), GOLD)
+		if S.training and S.mode == "Training" then
+			safe("train.rep", TrainShow.rep, data.gain or trainGain())
+		end
+	elseif kind == "GymLevel" then
+		trace("strength level", data.level)
+		if type(HUD.gymLevel) == "function" then
+			safe("hud.gymLevel", HUD.gymLevel, data.level)
+		else
+			safe("hud.toast", HUD.toast, "Strength Lv. " .. tostring(data.level) .. "!")
+		end
+		fxSound("level_up", 0.6)
+	elseif kind == "LevelUp" then
+		trace("level up", data.level, data.name, data.impact)
+		safe("hud.levelUp", HUD.levelUp, data)
+		fxSound("level_up", 0.8)
+	elseif kind == "Zone" then
+		safe("hud.toast", HUD.toast, "Fishing " .. tostring(data.name or ""))
+		Sfx.play("click")
+	elseif kind == "Bought" then
+		if (data.kind == "bar" or data.kind == "cosmic") and type(HUD.bought) == "function" then
+			-- a longer chain or a Cosmic rank: the HUD celebrates it itself
+			safe("hud.bought", HUD.bought, data.kind, data)
+		elseif data.kind == "bait" or data.kind == "aurora" then
+			-- the Bait Shop celebrates its own purchases; say it here only when it is closed
+			if not baitOpen() then
+				local what = data.kind == "aurora" and "Aurora Pearl: base luck 5x" or (tostring(data.name or "Food") .. " x" .. tostring(data.uses or 5))
+				safe("hud.toast", HUD.toast, "Bought " .. what .. "!")
+			end
+		else
+			safe("hud.toast", HUD.toast, "Bought " .. tostring(data.name or "") .. "!")
+		end
+		Sfx.play("reveal")
+	elseif kind == "Equipped" then
+		if data.kind == "feast" then
+			safe("hud.toast", HUD.toast, data.on == true and "Royal Feast on: 2x luck on manual slams" or "Royal Feast off")
+		elseif data.kind == "bait" and (data.id == false or data.id == nil) then
+			safe("hud.toast", HUD.toast, "Bare chain")
+		else
+			safe("hud.toast", HUD.toast, "Using " .. tostring(data.name or ""))
+		end
+		Sfx.play("click")
+	elseif kind == "Denied" then
+		local last = S.lastDecision
+		if data.reason == "TooEarly" and last and last.catchId == data.catchId and last.tries < 4 then
+			-- the server is still inside the minimum cycle: ask again when it opens
+			last.tries = last.tries + 1
+			task.delay(math.clamp(tonumber(data.retryIn) or 0.3, 0.05, 6) + 0.05, function()
+				if S.lastDecision == last then
+					fire("Decision", last.catchId, last.choice, last.slotIndex)
+				end
+			end)
+			return
+		end
+		local text = data.reason and DENY_TEXT[data.reason]
+		if text then
+			safe("hud.toast", HUD.toast, text)
+			Sfx.play("deny")
+		end
+	elseif kind == "Released" then
+		safe("hud.toast", HUD.toast, "Released  +" .. money(data.coins))
+		Sfx.play("coin")
+	end
+end)
+
+----------------------------------------------------------------------------------------
+-- character lifecycle: always give everything back
+----------------------------------------------------------------------------------------
+local function onCharacter(char)
+	if S.mode ~= "Idle" then
+		cancelAll("respawn")
+	else
+		safe("dock.cancel", DockShow.cancel)
+		safe("camera.finish", CameraRig.finish)
+	end
+	local hum = char:WaitForChild("Humanoid", 10)
+	if hum then
+		hum.Died:Connect(function()
+			if S.mode ~= "Idle" then
+				cancelAll("died")
+			end
+		end)
+	end
+	requestSync()
+end
+
+player.CharacterAdded:Connect(onCharacter)
+if player.Character then
+	task.spawn(onCharacter, player.Character)
+end
+
+----------------------------------------------------------------------------------------
+-- ambient loops: proximity prompts, exhibit animation, coin ticks
+----------------------------------------------------------------------------------------
+-- the separate "100x SLAM!" and "Odds" controls sit by the lift button only while a lift can start
+local liftContextNow = nil
+local function liftContext(visible)
+	visible = visible == true
+	if liftContextNow ~= visible then
+		liftContextNow = visible
+		shopCall("setLiftContext", visible)
+	end
+end
+task.spawn(function()
+	while true do
+		local snap = S.snapshot
+		shopOpen() -- keeps shopSeenOpenAt fresh for the B key
+		if S.mode == "Idle" and snap then
+			local near = nearStation()
+			local ready = near and not snap.pending and snap.state == "Idle"
+			safe("hud.setLiftEnabled", HUD.setLiftEnabled, ready)
+			liftContext(ready and not (HUD.isPanelOpen and HUD.isPanelOpen()))
+			if near then
+				safe("hud.setPrompt", HUD.setPrompt, "Press E, then click in the green!")
+			elseif baitReady and not nearBench() and nearStall() then
+				safe("hud.setPrompt", HUD.setPrompt, "Press E for the Bait Shop")
+			else
+				safe("hud.setPrompt", HUD.setPrompt, "Walk to the bar")
+			end
+			safe("hud.setTrainVisible", HUD.setTrainVisible, false)
+			-- the gym panel belongs to your own pull-up bar and nowhere else
+			gymShow(snap.firstDockDone == true and nearBench() and not shopOpen() and not (HUD.isPanelOpen and HUD.isPanelOpen()))
+		elseif S.mode == "Training" then
+			liftContext(false)
+			safe("hud.setLiftEnabled", HUD.setLiftEnabled, false)
+			safe("hud.setTrainVisible", HUD.setTrainVisible, false)
+			gymShow(nearBench())
+		else
+			gymShow(false)
+			liftContext(false)
+			safe("hud.setTrainVisible", HUD.setTrainVisible, false)
+		end
+		task.wait(0.15)
+	end
+end)
+
+local function exhibitsFolder()
+	local ocean = Workspace:FindFirstChild("Ocean")
+	local piers = ocean and ocean:FindFirstChild("Piers")
+	local pier = piers and piers:FindFirstChild("Pier1")
+	return pier and pier:FindFirstChild("Exhibits")
+end
+
+-- every player's equipped Mini Buddy floats by their shoulder (the server sets the attribute)
+if type(MiniBuddy) == "table" and type(MiniBuddy.start) == "function" then
+	task.spawn(function()
+		safe("minibuddy.start", MiniBuddy.start)
+	end)
+end
+
+-- docked creatures swim in the aquarium under the glass plot floor (TankSwim owns the motion)
+
+local TankSwim = optional(script.Parent, "TankSwim")
+if type(TankSwim) == "table" and type(TankSwim.start) == "function" then
+	task.spawn(function()
+		safe("tankswim.start", TankSwim.start)
+	end)
+end
+
+-- +$N pops rise through the glass above each earning creature, once a second
+task.spawn(function()
+	while true do
+		task.wait(1)
+		local snap = S.snapshot
+		if snap and snap.slots and (S.mode == "Idle" or S.mode == "Decision") then
+			for i = 1, #snap.slots do
+				local slot = snap.slots[i]
+				if slot then
+					local pos
+					if type(TankSwim) == "table" and type(TankSwim.popPosition) == "function" then
+						local ok, p = pcall(TankSwim.popPosition, i)
+						if ok and typeof(p) == "Vector3" then
+							pos = p
+						end
+					end
+					if not pos then
+						local home = Config.tankHome(i)
+						pos = pierPoint(Vector3.new(home.X, L.deckTopY + 1.3, home.Z))
+					end
+					safe("hud.worldPop", HUD.worldPop, pos, "+" .. money(slot.rate), GOLD)
+				end
+			end
+		end
+	end
+end)
+
+trace("controller ready")
+fire("Sync")

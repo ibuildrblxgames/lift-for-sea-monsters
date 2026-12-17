@@ -1,0 +1,2152 @@
+--!nonstrict
+-- LIFT THE OCEAN! / per-player session profile (server only).
+-- Plain tables and numbers only: nothing in here touches Instances, players or remotes, so every
+-- function can be unit tested with a supplied clock (see Tests.luau).
+--
+-- Conventions:
+--   * `now` is always a finite server time in seconds (LiftService passes os.clock()).
+--   * CASH IS EXACT (phase 7): `profile.coins` is a canonical digit string ("0", "8000000000000000")
+--     and `profile.milli` (0..999) the thousandths of a dollar still owed. Every credit, debit and
+--     comparison goes through Cash / BigCash; no number ever holds a balance, a price, a rate, a
+--     grant or a payout. Income is settled in whole milliseconds of the server clock (Profile.accrue).
+--   * Every mutating function validates its arguments and returns `ok, reason` (some return more
+--     values with details on success). On failure nothing has been changed.
+--   * Anything that changes the earning rate accrues at the OLD rate first, and so does anything
+--     that spends coins (the shop): accrue, then check the balance, then pay. Coins never go negative.
+--   * Bait: `profile.baits[i] == true` marks an owned bait (always 1..k without gaps because baits are
+--     bought in order), `profile.bait` is the equipped index and `profile.pearl` mirrors its luck (the
+--     old pearl factor).
+--
+-- Progression (phase 8, the owner's three rules; data: the kit's Cash.Strength, Config.levels =
+-- Catalog.levels for the slam bar's names, Config.tuning.zones = Catalog.zones):
+--   * REACH IS NEVER SOLD. Landing depth = 2 m x Strength (at least 10 m), with zero cash and no
+--     purchases, never capped: Profile.reach. There is no chain to buy; `chainIndex` / `paid.chain`
+--     of phase 7 saves are kept as inert data and never read.
+--   * ONLY A CONFIRMED PURCHASE CHANGES THE PULL-UP BAR. `profile.gym = { schema = 1, barId, level,
+--     xp }`: `barId` 1..15 is the bar that was bought (1 is free); earning cash, gaining Strength or
+--     XP, levelling up, opening a menu or rejoining never changes it. The purchase itself is the
+--     kit's GymSession (Quote -> Buy with the server's token), working on Profile.gymView.
+--   * LEVELS HAVE NO END. `gym.level` (1, 2, ... 16, ...) and `gym.xp` inside it: a level needs
+--     120 + 80 x (level - 1) XP, overflow carries. One completed rep on the owned bar gives the
+--     bar's Strength and XP once (both doubled once by the `strong` pass): Strength.complete, only
+--     ever called by GymSession on the server's clock. Slams give neither.
+--   * The slam bar is cosmetic: its tier follows Strength (Strength.slam, the Catalog thresholds).
+--   * Cosmic ranks (toggle Config.cosmicTest()): `profile.cosmicStage` 0..3, bought with cash at a
+--     recorded best landed depth (`profile.bestLanded`): Profile.buyCosmic. Toggle off: rank 0.
+--     They multiply income only and never touch reach.
+--   * A lift fishes the deepest zone its landing depth reaches, or an earlier unlocked zone the
+--     player picked (`profile.zoneChoice`, nil = deepest); a picked zone is fished near its bottom.
+--   * Income: every active creature earns Cash.rate(id, size, mutation, cosmic rank), recalculated
+--     whenever it is needed, never frozen; the tank earns Cash.total (x2 once with `rich`).
+--   * "rig" / "station" are old names of the pull-up bar: stationInfo / nextStation / stationAt /
+--     stationCount and the rig* aliases describe the PURCHASED bar and the next one to buy.
+--
+-- Phase 5 (Lucky Shop, saving):
+--   * The whole profile is plain data (numbers, strings, booleans, tables with string keys or
+--     arrays) because Store writes it to the data store as it is. Never put anything else in it.
+--     `lastAccrue` is a session clock: Profile.restore resets it after a load.
+--   * Luck: `profile.pearl` is the equipped bait's luck (the bait ladder, Config.tuning.baits). A
+--     lift's normal luck is bait x tide x CatchMath.depthLuck(depth): Profile.normalLuck / Profile.luck.
+--     The roll itself is LuckyOdds (see LiftService).
+--   * `profile.LuckyShop` is the Lucky Shop kit's bucket { charges, minis, receipts, last }: only
+--     LuckyShopServer writes it, inside Store.atomic. `profile.cashReceipts` is the same idea for
+--     cash packs. `profile.serial` is the last boosted-slam serial handed out (only ever rises).
+--   * `profile.pendingCatch` = a committed catch that has not been docked or released yet; it is
+--     saved, so a catch (above all a paid one) survives a disconnect: Profile.settlePending.
+--   * Passes (`profile.passes`): strong = 2x Strength per rep, rich = 2x tank income, sweep = AUTO
+--     lift allowed, space = +3 tank slots. Trails and Mini Buddies are cosmetic only.
+
+local Ocean = game:GetService("ReplicatedStorage"):WaitForChild("Ocean")
+local Config = require(Ocean:WaitForChild("Config"))
+local CatchMath = require(Ocean:WaitForChild("CatchMath"))
+local LuckyOdds = require(Ocean:WaitForChild("LuckyOdds"))
+local Cash = require(Ocean:WaitForChild("Cash"))
+local BigCash = Cash.BigCash
+local Income = Cash.Income
+local Strength = Cash.Strength -- the kit's gym maths: bars, slam, reach, needed, gain, complete
+local GymSession = require(script.Parent.GymSession) -- the kit's gym session: Profile uses its initialize (validation) only
+local BARS = Strength.bars -- the 15 pull-up bars: { id, name, price (digit string), strength, xp }
+
+local T = Config.tuning
+
+local Profile = {}
+
+Profile.SCHEMA = 3 -- `profile.schema`: 2 = big cash (digit strings), Cosmic ranks, variants; 3 = the manual gym (`gym`)
+Profile.MAX_STRENGTH = 5e6 -- clamp used by the Studio preview tool only (the game itself has no Strength cap below the kit's exact-integer bound)
+Profile.MAX_GYM_LEVEL = 1e9 -- clamp used by the Studio preview tool only (the training level has no upper end)
+Profile.MAX_COINS = 2 ^ 53 - 1 -- Studio preview: clamp of a NUMBER handed to setCoins (a digit string is exact)
+Profile.MAX_COIN_DIGITS = 100 -- Studio preview: longest digit string setCoins takes (BigCash holds 120)
+local MAX_ELAPSED_MS = 2592000000 -- one settlement never covers more than 30 days
+
+-- catalogues (ordered). The fallbacks keep this module loadable next to an incomplete Config.
+local BAITS = T.baits
+if type(BAITS) ~= "table" or #BAITS == 0 then
+	BAITS = { { id = "Worm", name = "Worm", price = 0, luck = T.startPearl } }
+end
+local TRAILS = T.trails
+if type(TRAILS) ~= "table" then
+	TRAILS = {}
+end
+local trailById = {}
+for _, trail in ipairs(TRAILS) do
+	trailById[trail.id] = trail
+end
+local MONEY = T.monetization
+if type(MONEY) ~= "table" then
+	MONEY = {}
+end
+local PASS_KEYS = { "strong", "rich", "sweep", "space" }
+local CASH_FACTOR = tonumber(MONEY.cashFactor) or 2
+local EXTRA_SLOTS = tonumber(MONEY.extraSlots) or 3
+Profile.PASS_KEYS = PASS_KEYS
+local LEVELS = Config.levels
+if type(LEVELS) ~= "table" or #LEVELS == 0 then
+	LEVELS = {
+		{ level = 1, at = 0, xp = T.training.gain or 1, price = 0, pull = T.training.name or "Pull-up bar", slam = "Barbell", impact = "Ripples" },
+	}
+end
+local ZONES = T.zones
+if type(ZONES) ~= "table" or #ZONES == 0 then
+	ZONES = { { id = "Shallows", name = "Shallows", depth = 0, rate = 1, playable = true } }
+end
+
+----------------------------------------------------------------------------------------
+-- small validators (also used by LiftService)
+----------------------------------------------------------------------------------------
+function Profile.isFinite(x)
+	return type(x) == "number" and x == x and x ~= math.huge and x ~= -math.huge
+end
+
+function Profile.isInteger(x)
+	return Profile.isFinite(x) and x == math.floor(x)
+end
+
+local isFinite = Profile.isFinite
+local isInteger = Profile.isInteger
+
+local function validSlot(profile, slotIndex)
+	return isInteger(slotIndex) and slotIndex >= 1 and slotIndex <= #profile.slots
+end
+
+local function deepCopy(value)
+	if type(value) ~= "table" then
+		return value
+	end
+	local out = {}
+	for k, v in pairs(value) do
+		out[k] = deepCopy(v)
+	end
+	return out
+end
+
+local function hasPass(profile, key)
+	return type(profile.passes) == "table" and profile.passes[key] == true
+end
+
+local function speciesRecord(speciesId)
+	if type(speciesId) ~= "string" then
+		return nil
+	end
+	return Config.species[speciesId]
+end
+
+local isCash = BigCash.valid
+
+-- add an exact amount (a digit string) to the wallet
+local function credit(profile, amount)
+	profile.coins = BigCash.add(profile.coins, amount)
+end
+
+-- the price of a catalogue record as a digit string, or nil when the data is unusable
+local function priceOf(rec)
+	local price = rec.price
+	if not isCash(price) then
+		return nil
+	end
+	return price
+end
+
+local SIZE_OK, MUTATION_OK = {}, {}
+for _, name in ipairs(Cash.sizes) do
+	SIZE_OK[name] = true
+end
+for _, name in ipairs(Cash.mutations) do
+	MUTATION_OK[name] = true
+end
+local function sizeOf(value)
+	return SIZE_OK[value] and value or "Standard"
+end
+local function mutationOf(value)
+	return MUTATION_OK[value] and value or "Natural"
+end
+
+-- the Cosmic rank that counts: the saved one while the Cosmic test is on, else 0 for everyone
+local function stageOf(profile)
+	if not Config.cosmicTest() then
+		return 0
+	end
+	local stage = profile.cosmicStage
+	if stage == 1 or stage == 2 or stage == 3 then
+		return stage
+	end
+	return 0
+end
+
+-- the saved Cosmic rank 0..3 (whatever the toggle says)
+local function savedStage(profile)
+	local stage = profile.cosmicStage
+	if stage == 1 or stage == 2 or stage == 3 then
+		return stage
+	end
+	return 0
+end
+
+-- luck factor of a bait record (never below 1)
+local function luckOf(rec)
+	local luck = rec.luck
+	if not isFinite(luck) or luck < 1 then
+		return 1
+	end
+	return luck
+end
+
+-- highest owned bait index (owned baits are always 1..k)
+local function highestBait(profile)
+	local highest = 0
+	for i = 1, #BAITS do
+		if profile.baits[i] then
+			highest = i
+		else
+			break
+		end
+	end
+	return highest
+end
+
+local function baitRecord(index)
+	local rec = BAITS[index]
+	return {
+		index = index,
+		id = rec.id,
+		name = rec.name,
+		price = priceOf(rec) or "0", -- a digit string
+		luck = luckOf(rec),
+	}
+end
+
+-- tier 1..15 of the SLAM BAR a Strength shows: the kit's Strength.slam (the same thresholds as
+-- Catalog.levelForStrength, which answers for anything that is not a whole Strength). Cosmetic.
+local function slamOf(strength)
+	if isInteger(strength) and strength >= 0 then
+		local ok, row = pcall(Strength.slam, strength)
+		if ok and type(row) == "table" and LEVELS[row.tier] then
+			return row.tier
+		end
+	end
+	local level = 1
+	if isFinite(strength) then
+		for i = #LEVELS, 2, -1 do
+			if strength >= LEVELS[i].at then
+				level = i
+				break
+			end
+		end
+	end
+	return level
+end
+
+-- the gym state of a profile, { schema = 1, barId, level, xp }: what was saved, or (for a table
+-- that has none, which a loaded profile never is) the free bar at level 1 without changing anything
+local NO_GYM = table.freeze({ schema = 1, barId = 1, level = 1, xp = 0 })
+local function gymOf(profile)
+	local gym = profile.gym
+	if
+		type(gym) == "table"
+		and isInteger(gym.barId)
+		and BARS[gym.barId]
+		and isInteger(gym.level)
+		and gym.level >= 1
+		and isInteger(gym.xp)
+		and gym.xp >= 0
+	then
+		return gym
+	end
+	return NO_GYM
+end
+
+-- the PURCHASED pull-up bar 1..15: only a confirmed purchase changes it (never Strength, XP, the
+-- level or cash)
+local function barOf(profile)
+	return gymOf(profile).barId
+end
+
+-- 1 or 2: what the `strong` pass multiplies both gains of a rep by, once
+local function workout(profile)
+	return hasPass(profile, "strong") and 2 or 1
+end
+
+-- Strength and XP one completed rep gives on bar `barId` with a x`multiplier` workout (Strength.gain)
+local function gainsOf(barId, multiplier)
+	local ok, strength, xp = pcall(Strength.gain, barId, multiplier)
+	if ok then
+		return strength, xp
+	end
+	return BARS[1].strength * multiplier, BARS[1].xp * multiplier
+end
+
+-- XP a training level needs (Strength.needed: 120 + 80 x (level - 1))
+local function neededFor(level)
+	local ok, needed = pcall(Strength.needed, level)
+	if ok then
+		return needed
+	end
+	return 120
+end
+
+-- a bar as the snapshot's `station` shows it: `level` / `tier` = the bar id, `xp` = XP per rep,
+-- `gain` = Strength per rep (both with a x`multiplier` workout)
+local function stationRecord(barId, multiplier)
+	local strength, xp = gainsOf(barId, multiplier)
+	return {
+		level = barId,
+		name = BARS[barId].name,
+		xp = xp,
+		tier = barId,
+		gain = strength,
+	}
+end
+
+-- exact reps from `strength` until `target` Strength is reached at `gain` Strength per rep
+local function repsTo(strength, target, gain)
+	if not isInteger(strength) or strength < 0 or not isFinite(target) or not isFinite(gain) or gain < 1 then
+		return 0
+	end
+	if target <= strength then
+		return 0
+	end
+	return math.ceil((target - strength) / gain)
+end
+
+local function zoneRecord(index)
+	local zone = ZONES[index]
+	return { index = index, id = zone.id, name = zone.name, depth = zone.depth }
+end
+
+-- a specimen's own uid: `extra.uid` (handed out when it was caught) or a new one
+local function takeUid(profile, extra)
+	local uid = type(extra) == "table" and extra.uid or nil
+	if isInteger(uid) and uid >= 1 then
+		if uid >= profile.nextUid then
+			profile.nextUid = uid + 1
+		end
+		return uid
+	end
+	uid = profile.nextUid
+	profile.nextUid = uid + 1
+	return uid
+end
+
+-- is the specimen `extra.uid` already in the tank? (the same specimen never sits in two slots)
+local function uidDocked(profile, extra)
+	local uid = type(extra) == "table" and extra.uid or nil
+	if uid == nil then
+		return false
+	end
+	for i = 1, #profile.slots do
+		local slot = profile.slots[i]
+		if slot and slot.uid == uid then
+			return true
+		end
+	end
+	return false
+end
+
+-- a tank record. No rate is stored: income is recalculated from id, size, mutation and Cosmic rank.
+local function makeEntry(profile, species, extra)
+	return {
+		uid = takeUid(profile, extra),
+		speciesId = species.id,
+		name = species.name,
+		tier = species.tier,
+		pinned = false,
+		size = sizeOf(type(extra) == "table" and extra.size or nil),
+		mutation = mutationOf(type(extra) == "table" and extra.mutation or nil),
+	}
+end
+
+----------------------------------------------------------------------------------------
+-- construction
+----------------------------------------------------------------------------------------
+function Profile.new(now)
+	if not isFinite(now) then
+		now = 0
+	end
+	local slots = {}
+	for i = 1, T.slots do
+		slots[i] = false
+	end
+	return {
+		schema = Profile.SCHEMA, -- shape of this table (Profile.migrate brings older saves up to it)
+		strength = T.startStrength, -- = XP; only training raises it
+		coins = isCash(T.startCoins) and T.startCoins or "0", -- the wallet: whole dollars, a digit string
+		milli = 0, -- thousandths of a dollar still owed, 0..999
+		pearl = luckOf(BAITS[1]), -- luck of the equipped bait (the old pearl factor)
+		baits = { true }, -- [index] = true for every owned bait (the first one is free)
+		bait = 1, -- equipped bait index
+		gym = { schema = 1, barId = 1, level = 1, xp = 0 }, -- the gym: the PURCHASED pull-up bar 1..15 (1 is free), the training level (no upper end) and the XP inside it
+		cosmicStage = 0, -- paid Cosmic rank 0..3 (x1 / x10 / x100 / x1000 on Cosmic Ocean creatures)
+		bestLanded = 0, -- deepest confirmed landing in metres (the Cosmic rank test reads it)
+		paid = { cosmic = {} }, -- what was paid: cosmic["s<stage>"] = price (digit string)
+		zoneChoice = nil, -- index of an earlier unlocked zone the player wants to fish, nil = deepest
+		passes = { strong = false, rich = false, sweep = false, space = false }, -- game passes owned
+		trails = { owned = {}, equipped = nil }, -- lift trails: owned[id] = true, equipped = id | nil
+		equippedMini = nil, -- Mini Buddy id following the player, or nil
+		LuckyShop = { charges = 0, minis = {}, receipts = {} }, -- the Lucky Shop kit's bucket (+ `last`)
+		cashReceipts = {}, -- [purchaseId] = { key, productId, coins (digit string) }: cash packs already granted
+		serial = 0, -- last boosted-slam serial handed out
+		pendingCatch = nil, -- { speciesId, serial | nil, boosted, size, mutation, uid }: caught, not yet docked or released
+		slots = slots, -- [i] = false | { uid, speciesId, name, tier, pinned, size, mutation }
+		log = {}, -- [speciesId] = times caught
+		catches = 0, -- committed lifts this session
+		firstDockDone = false,
+		lastAccrue = now,
+		nextUid = 1,
+	}
+end
+
+----------------------------------------------------------------------------------------
+-- queries (no mutation)
+----------------------------------------------------------------------------------------
+-- the Cosmic rank that counts for this profile right now (0 while the Cosmic test is off)
+function Profile.cosmicStage(profile)
+	return stageOf(profile)
+end
+
+-- dollars per second of ONE creature for this profile, a digit string ("0" for anything that is
+-- not an earning creature). Recalculated every time: nothing is frozen at dock time.
+function Profile.rateOf(profile, speciesId, size, mutation)
+	return Cash.rate(speciesId, sizeOf(size), mutationOf(mutation), stageOf(profile)) or "0"
+end
+
+-- dollars per second of the creature in a slot ("0" for an empty slot)
+function Profile.slotRate(profile, slotIndex)
+	local slot = profile.slots[slotIndex]
+	if not slot then
+		return "0"
+	end
+	return Profile.rateOf(profile, slot.speciesId, slot.size, slot.mutation)
+end
+
+-- dollars per second of the whole tank, a digit string: the sum of the active creatures, then the
+-- `rich` pass doubles the sum once
+function Profile.totalRate(profile)
+	local active = {}
+	for i = 1, #profile.slots do
+		local slot = profile.slots[i]
+		if slot then
+			table.insert(active, { id = slot.speciesId, size = slot.size, mutation = slot.mutation })
+		end
+	end
+	local rich = hasPass(profile, "rich")
+	if CASH_FACTOR == 2 then
+		return Cash.total(active, stageOf(profile), rich)
+	end
+	local total = Cash.total(active, stageOf(profile), false)
+	if rich then
+		total = BigCash.mulSmall(total, CASH_FACTOR)
+	end
+	return total
+end
+
+-- whole milliseconds of the session clock at the last settlement
+local function lastMs(profile)
+	local last = profile.lastAccrue
+	if not isFinite(last) then
+		return 0
+	end
+	return math.ceil(last * 1000 - 1e-6)
+end
+
+-- whole milliseconds earned between the last settlement and `now` (never negative, bounded)
+local function elapsedMs(profile, now)
+	local elapsed = math.floor(now * 1000) - lastMs(profile)
+	if elapsed <= 0 then
+		return 0
+	end
+	return math.min(elapsed, MAX_ELAPSED_MS)
+end
+
+-- the exact wallet at `now` without changing the profile: coins (digit string), milli (0..999)
+function Profile.walletAt(profile, now)
+	local coins, milli = profile.coins, profile.milli
+	if isFinite(now) then
+		local elapsed = elapsedMs(profile, now)
+		if elapsed > 0 then
+			local ok, newCoins, newMilli = pcall(Cash.settle, coins, Profile.totalRate(profile), elapsed, milli)
+			if ok then
+				coins, milli = newCoins, newMilli
+			end
+		end
+	end
+	return coins, milli
+end
+Profile.coinsAt = Profile.walletAt -- the old name
+
+-- can the wallet pay `price` (a digit string) right now?
+function Profile.canAfford(profile, price)
+	return isCash(price) and BigCash.compare(profile.coins, price) >= 0
+end
+
+function Profile.firstEmptySlot(profile)
+	for i = 1, #profile.slots do
+		if not profile.slots[i] then
+			return i
+		end
+	end
+	return nil
+end
+
+-- index of the lowest earning slot that is occupied and not pinned (ties: lowest index), or nil
+function Profile.lowestUnpinned(profile)
+	local best = nil
+	for i = 1, #profile.slots do
+		local slot = profile.slots[i]
+		if slot and not slot.pinned then
+			if best == nil or BigCash.compare(Profile.slotRate(profile, i), Profile.slotRate(profile, best)) < 0 then
+				best = i
+			end
+		end
+	end
+	return best
+end
+
+function Profile.logCount(profile, speciesId)
+	return profile.log[speciesId] or 0
+end
+
+----------------------------------------------------------------------------------------
+-- bait queries
+----------------------------------------------------------------------------------------
+function Profile.baitCount()
+	return #BAITS
+end
+
+-- copy of a bait: { index, id, name, price, luck }, or nil
+function Profile.baitAt(index)
+	if not isInteger(index) or not BAITS[index] then
+		return nil
+	end
+	return baitRecord(index)
+end
+
+function Profile.ownsBait(profile, index)
+	return isInteger(index) and profile.baits[index] == true
+end
+
+-- the equipped bait: { index, id, name, luck }
+function Profile.baitInfo(profile)
+	local index = profile.bait
+	if not BAITS[index] then
+		index = 1
+	end
+	local rec = baitRecord(index)
+	return { index = rec.index, id = rec.id, name = rec.name, luck = rec.luck }
+end
+
+-- the next bait that can be bought: { index, id, name, price, luck }, or nil when all are owned
+function Profile.nextBait(profile)
+	local index = highestBait(profile) + 1
+	if not BAITS[index] then
+		return nil
+	end
+	return baitRecord(index)
+end
+
+-- index of the owned bait after the equipped one, wrapping round (the shop prompt cycles with it)
+function Profile.cycleBait(profile)
+	local owned = highestBait(profile)
+	if owned < 1 then
+		return 1
+	end
+	local index = profile.bait + 1
+	if index > owned or index < 1 then
+		index = 1
+	end
+	return index
+end
+
+----------------------------------------------------------------------------------------
+-- the slam bar (cosmetic: its tier follows Strength by itself; nothing is bought)
+----------------------------------------------------------------------------------------
+function Profile.levelCount()
+	return #LEVELS
+end
+
+-- copy of a slam bar tier: { level, at, pull, slam, impact }, or nil
+function Profile.levelAt(level)
+	if not isInteger(level) or not LEVELS[level] then
+		return nil
+	end
+	local rec = LEVELS[level]
+	return {
+		level = level,
+		at = rec.at,
+		pull = rec.pull,
+		slam = rec.slam,
+		impact = rec.impact,
+	}
+end
+
+-- tier 1..15 of the SLAM BAR for a Strength (the kit's Strength.slam; the same thresholds as
+-- Catalog.levelForStrength). Cosmetic only: it never selects a pull-up bar.
+function Profile.slamLevel(strength)
+	if not isFinite(strength) then
+		return 1
+	end
+	return slamOf(strength)
+end
+
+-- the slam bar at a Strength and the way to the next one:
+-- { index, name, impact, at, count, progress (0..1), nextAt | nil, nextName | nil, toNext | nil }
+-- (`toNext` = Strength still missing; at the top level progress is 1 and the next* fields are nil)
+function Profile.levelInfo(strength)
+	if not isFinite(strength) then
+		strength = 0
+	end
+	local index = Profile.slamLevel(strength)
+	local rec = LEVELS[index]
+	local info = {
+		index = index,
+		name = rec.slam,
+		impact = rec.impact,
+		at = rec.at,
+		count = #LEVELS,
+		progress = 1,
+	}
+	local nextRec = LEVELS[index + 1]
+	if nextRec then
+		info.nextAt = nextRec.at
+		info.nextName = nextRec.slam
+		info.toNext = math.max(0, nextRec.at - strength)
+		local span = nextRec.at - rec.at
+		if span > 0 then
+			info.progress = math.clamp((strength - rec.at) / span, 0, 1)
+		else
+			info.progress = 0
+		end
+	end
+	return info
+end
+
+-- the same bar in the kit's words: { tier, name, at, nextAt | nil } (Strength.slam; cosmetic only)
+function Profile.slamInfo(strength)
+	if not isFinite(strength) then
+		strength = 0
+	end
+	local tier = slamOf(strength)
+	local rec = LEVELS[tier]
+	local nextRec = LEVELS[tier + 1]
+	return { tier = tier, name = rec.slam, at = rec.at, nextAt = nextRec and nextRec.at or nil }
+end
+
+-- exact reps on the OWNED bar (x2 with the `strong` pass) until `target` Strength is reached
+function Profile.repsToStrength(profile, target)
+	return repsTo(profile.strength, target, Profile.trainGain(profile))
+end
+
+-- reps on the owned bar still needed for the next SLAM bar, or nil at the top tier
+function Profile.repsToLevel(profile)
+	local nextRec = LEVELS[Profile.slamLevel(profile.strength) + 1]
+	if not nextRec then
+		return nil
+	end
+	return Profile.repsToStrength(profile, nextRec.at)
+end
+
+----------------------------------------------------------------------------------------
+-- the pull-up bars (the kit's Strength.bars) and the gym state `profile.gym`
+----------------------------------------------------------------------------------------
+function Profile.stationCount()
+	return #BARS
+end
+
+-- copy of a bar of the catalogue: { level, tier, id, name, price (digit string), strength, xp },
+-- or nil (`strength` / `xp`: what one rep gives without a pass)
+function Profile.stationAt(id)
+	if not isInteger(id) or not BARS[id] then
+		return nil
+	end
+	local bar = BARS[id]
+	return { level = id, tier = id, id = id, name = bar.name, price = bar.price, strength = bar.strength, xp = bar.xp }
+end
+
+-- the PURCHASED bar: { level = barId, tier = barId, name, xp (XP per rep), gain (Strength per rep) }
+-- (both gains as a rep really gives them: doubled once by the `strong` pass)
+function Profile.stationInfo(profile)
+	return stationRecord(barOf(profile), workout(profile))
+end
+
+-- the next bar that can be bought: { level, tier, name, price (digit string), strength, xp }, or
+-- nil when bar 15 is owned. One exact price in cash; no Strength, level, biome or chain is needed.
+-- (`strength` / `xp`: what a rep would really give there, the `strong` pass included)
+function Profile.nextStation(profile)
+	local id = barOf(profile) + 1
+	local bar = BARS[id]
+	if not bar then
+		return nil
+	end
+	local strength, xp = gainsOf(id, workout(profile))
+	return { level = id, tier = id, name = bar.name, price = bar.price, strength = strength, xp = xp }
+end
+
+-- Strength one completed rep gives: the owned bar's, doubled by the `strong` pass
+function Profile.trainGain(profile)
+	return (gainsOf(barOf(profile), workout(profile)))
+end
+
+-- XP one completed rep gives: the owned bar's, doubled by the `strong` pass
+function Profile.trainXp(profile)
+	local _, xp = gainsOf(barOf(profile), workout(profile))
+	return xp
+end
+
+-- 1, or 2 with the `strong` pass: what both gains of a rep are multiplied by, once
+function Profile.workout(profile)
+	return workout(profile)
+end
+
+-- The gym of the snapshot: { barId, barName, level, xp, needed, strengthGain, xpGain, next =
+-- { id, name, price (digit string), strength, xp } | nil }. `level` has no upper end; `needed` is
+-- the XP of the current level (Strength.needed); the gains include the `strong` pass.
+function Profile.gymInfo(profile)
+	local gym = gymOf(profile)
+	local multiplier = workout(profile)
+	local strength, xp = gainsOf(gym.barId, multiplier)
+	local info = {
+		barId = gym.barId,
+		barName = BARS[gym.barId].name,
+		level = gym.level,
+		xp = gym.xp,
+		needed = neededFor(gym.level),
+		strengthGain = strength,
+		xpGain = xp,
+		next = nil,
+	}
+	local offer = BARS[gym.barId + 1]
+	if offer then
+		local nextStrength, nextXp = gainsOf(offer.id, multiplier)
+		info.next = { id = offer.id, name = offer.name, price = offer.price, strength = nextStrength, xp = nextXp }
+	end
+	return info
+end
+
+-- The profile as the kit's GymSession / GymServer want it: `Cash` <-> `coins`, `Strength` <->
+-- `strength`, `Gym` <-> `gym`. A VIEW of the real profile (every read and write goes straight to
+-- it), never a copy and never a second wallet. LiftService keeps one per loaded profile.
+local VIEW_FIELDS = { Cash = "coins", Strength = "strength", Gym = "gym" }
+function Profile.gymView(profile)
+	return setmetatable({}, {
+		__index = function(_, key)
+			local field = VIEW_FIELDS[key]
+			if field then
+				return profile[field]
+			end
+			return nil
+		end,
+		__newindex = function(_, key, value)
+			local field = VIEW_FIELDS[key]
+			if not field then
+				error("the gym view carries Cash, Strength and Gym only", 2)
+			end
+			profile[field] = value
+		end,
+	})
+end
+
+----------------------------------------------------------------------------------------
+-- zones
+----------------------------------------------------------------------------------------
+function Profile.zoneCount()
+	return #ZONES
+end
+
+-- copy of a zone: { index, id, name, depth }, or nil
+function Profile.zoneAt(index)
+	if not isInteger(index) or not ZONES[index] then
+		return nil
+	end
+	return zoneRecord(index)
+end
+
+-- index of the deepest zone a depth reaches (zones are ordered shallowest first)
+function Profile.zoneIndexForDepth(depth)
+	local index = 1
+	if not isFinite(depth) then
+		return index
+	end
+	for i = 2, #ZONES do
+		local zone = ZONES[i]
+		if zone.playable == false or depth < zone.depth then
+			break
+		end
+		index = i
+	end
+	return index
+end
+
+-- how many zones a Strength reaches (the deepest zone its landing depth reaches)
+function Profile.zonesUnlocked(strength)
+	return Profile.zoneIndexForDepth(CatchMath.landingDepth(strength))
+end
+
+-- How deep this profile lands: landing depth, raw depth. ONE rule (phase 8): reach = 2 x Strength
+-- (the kit's Strength.reach), never shallower than minDepth (10 m) and never capped: not by cash,
+-- not by a purchase, not at 500,000 m and not at the last biome. The landed biome, the fish, the
+-- shown metres, the recorded best landing and the snapshot all come from this one number.
+function Profile.reach(profile)
+	return CatchMath.landingDepth(profile.strength), profile.strength * T.metersPerStrength
+end
+
+-- how many zones this profile can fish (the deepest zone its landing depth reaches)
+function Profile.unlocked(profile)
+	return Profile.zoneIndexForDepth((Profile.reach(profile)))
+end
+
+-- has the player a confirmed catch in zone `zoneIndex`? (the journal counts every committed catch)
+function Profile.caughtIn(profile, zoneIndex)
+	local zone = ZONES[zoneIndex]
+	local list = zone and Config.creatures[zone.id] or nil
+	if not list then
+		return false
+	end
+	for _, species in ipairs(list) do
+		if (profile.log[species.id] or 0) >= 1 then
+			return true
+		end
+	end
+	return false
+end
+
+-- where the next lift fishes: zone index, dive depth in metres.
+-- Default: the deepest unlocked zone at the full depth. With a valid `zoneChoice` (an earlier
+-- zone): that zone, near its bottom but clear of the next gate's near-miss band.
+function Profile.fishing(profile)
+	local reach = Profile.reach(profile)
+	local unlocked = Profile.zoneIndexForDepth(reach)
+	local choice = profile.zoneChoice
+	if isInteger(choice) and choice >= 1 and choice < unlocked then
+		local floor = math.max(ZONES[choice].depth, T.minDepth or 0)
+		local ceiling = ZONES[choice + 1].depth - (T.nearMissMeters or 0) - 1
+		return choice, math.min(reach, math.max(floor, ceiling))
+	end
+	return unlocked, reach
+end
+
+-- the next zone still to unlock and the way there:
+-- { index, id, name, depth, strength (needed), reps (exact reps still needed on the owned bar) },
+-- or nil when every zone is unlocked
+function Profile.nextZone(profile)
+	local index = Profile.unlocked(profile) + 1
+	local zone = ZONES[index]
+	if not zone or zone.playable == false then
+		return nil
+	end
+	local needed = math.ceil(zone.depth / T.metersPerStrength)
+	local info = zoneRecord(index)
+	info.strength = needed
+	info.reps = repsTo(profile.strength, needed, Profile.trainGain(profile))
+	return info
+end
+
+local COSMIC_X = { [0] = 1, 10, 100, 1000 }
+
+-- The Cosmic ranks (the snapshot's `cosmic`): { enabled, stage, multiplier, bestDepth, next =
+-- { stage, multiplier, price, needDepth, depthOk, canBuy } | nil }. `stage` is the rank that counts
+-- (0 while the test is off); `next` is nil when the test is off or rank 3 is owned.
+function Profile.cosmicInfo(profile, coins)
+	local enabled = Config.cosmicTest()
+	local stage = stageOf(profile)
+	local best = isFinite(profile.bestLanded) and math.max(0, math.floor(profile.bestLanded)) or 0
+	local info = { enabled = enabled, stage = stage, multiplier = COSMIC_X[stage], bestDepth = best, next = nil }
+	local nextStage = stage + 1
+	local price = Income.cosmicCost[nextStage]
+	local needDepth = Income.cosmicReach[nextStage]
+	if enabled and isCash(price) and needDepth then
+		local depthOk = Profile.unlocked(profile) >= #ZONES and Strength.eligible(best) >= nextStage
+		info.next = {
+			stage = nextStage,
+			multiplier = COSMIC_X[nextStage],
+			price = price,
+			needDepth = needDepth,
+			depthOk = depthOk,
+			canBuy = depthOk and BigCash.compare(coins or profile.coins, price) >= 0,
+		}
+	end
+	return info
+end
+
+----------------------------------------------------------------------------------------
+-- mutations (all return ok, reason)
+----------------------------------------------------------------------------------------
+
+-- Settle the income earned since the last settlement at the CURRENT (old) rate: whole milliseconds
+-- of the server clock, the remainder kept in `milli` (thousandths of a dollar). Call it before
+-- anything that changes the rate or spends cash. The wallet only ever grows here.
+function Profile.accrue(profile, now)
+	if not isFinite(now) then
+		return false, "BadTime"
+	end
+	local elapsed = elapsedMs(profile, now)
+	if elapsed > 0 then
+		local ok, coins, milli = pcall(Cash.settle, profile.coins, Profile.totalRate(profile), elapsed, profile.milli)
+		if ok then
+			profile.coins, profile.milli = coins, milli
+		end -- (not ok = the 120-digit ceiling of BigCash: the wallet stays where it is)
+	end
+	if math.floor(now * 1000) > lastMs(profile) then
+		profile.lastAccrue = math.floor(now * 1000) / 1000
+	end
+	return true
+end
+
+-- put a new creature in an EMPTY slot. `extra` = { size, mutation, uid } of the specimen (default:
+-- Standard, Natural, a new uid). The same specimen (uid) can never sit in two slots.
+function Profile.dock(profile, now, slotIndex, speciesId, extra)
+	local species = speciesRecord(speciesId)
+	if not species then
+		return false, "UnknownSpecies"
+	end
+	if not isFinite(now) then
+		return false, "BadTime"
+	end
+	if not validSlot(profile, slotIndex) then
+		return false, "BadSlot"
+	end
+	if profile.slots[slotIndex] then
+		return false, "SlotOccupied"
+	end
+	if uidDocked(profile, extra) then
+		return false, "DuplicateSpecimen"
+	end
+	Profile.accrue(profile, now) -- old rate first
+	profile.slots[slotIndex] = makeEntry(profile, species, extra)
+	profile.firstDockDone = true
+	return true
+end
+
+-- replace an occupied, unpinned slot. The old creature is archived (no cash).
+-- success: true, nil, { oldSpeciesId, oldName, oldRate, newRate, gain, loss }   (rates of the two
+-- creatures and the change of the tank rate before passes: one of gain / loss is "0"; digit strings)
+function Profile.swap(profile, now, slotIndex, speciesId, extra)
+	local species = speciesRecord(speciesId)
+	if not species then
+		return false, "UnknownSpecies"
+	end
+	if not isFinite(now) then
+		return false, "BadTime"
+	end
+	if not validSlot(profile, slotIndex) then
+		return false, "BadSlot"
+	end
+	local old = profile.slots[slotIndex]
+	if not old then
+		return false, "SlotEmpty"
+	end
+	if old.pinned then
+		return false, "SlotPinned"
+	end
+	if uidDocked(profile, extra) then
+		return false, "DuplicateSpecimen"
+	end
+	Profile.accrue(profile, now) -- old rate first
+	local oldRate = Profile.slotRate(profile, slotIndex)
+	profile.slots[slotIndex] = makeEntry(profile, species, extra)
+	profile.firstDockDone = true
+	local newRate = Profile.slotRate(profile, slotIndex)
+	local gain, loss = "0", "0"
+	if BigCash.compare(newRate, oldRate) >= 0 then
+		gain = BigCash.sub(newRate, oldRate)
+	else
+		loss = BigCash.sub(oldRate, newRate)
+	end
+	return true, nil, {
+		oldSpeciesId = old.speciesId,
+		oldName = old.name,
+		oldRate = oldRate,
+		newRate = newRate,
+		gain = gain,
+		loss = loss,
+	}
+end
+
+-- what releasing a specimen pays right now: 20 seconds of that creature's own rate (digit string)
+function Profile.releaseValue(profile, speciesId, extra)
+	local size = type(extra) == "table" and extra.size or nil
+	local mutation = type(extra) == "table" and extra.mutation or nil
+	return CatchMath.releasePayout(Profile.rateOf(profile, speciesId, size, mutation))
+end
+
+-- let a caught creature go for cash (`extra` = { size, mutation } of the specimen).
+-- success: true, nil, payout (digit string)
+function Profile.release(profile, now, speciesId, extra)
+	local species = speciesRecord(speciesId)
+	if not species then
+		return false, "UnknownSpecies"
+	end
+	if not isFinite(now) then
+		return false, "BadTime"
+	end
+	Profile.accrue(profile, now)
+	local payout = Profile.releaseValue(profile, speciesId, extra)
+	credit(profile, payout)
+	return true, nil, payout
+end
+
+function Profile.pin(profile, now, slotIndex, pinned)
+	if type(pinned) ~= "boolean" then
+		return false, "BadArguments"
+	end
+	if not isFinite(now) then
+		return false, "BadTime"
+	end
+	if not validSlot(profile, slotIndex) then
+		return false, "BadSlot"
+	end
+	local slot = profile.slots[slotIndex]
+	if not slot then
+		return false, "SlotEmpty"
+	end
+	Profile.accrue(profile, now)
+	slot.pinned = pinned
+	return true
+end
+
+-- (Training: there is no Profile.train any more. A rep is completed only by the kit's GymSession,
+-- on the server's clock, working on Profile.gymView(profile): see LiftService.)
+
+-- buy the NEXT bait (sequential, one time each) and equip it. Settles first, then needs the whole
+-- price in the wallet (exact comparison). success: true, nil, { index, id, name, price, luck }
+-- failure: "BadTime" | "BadIndex" | "AlreadyOwned" | "NotNext" | "Unavailable" | "NotEnoughCoins"
+-- (a refusal for coins has still banked the coins earned so far: the balance itself is unchanged)
+function Profile.buyBait(profile, now, index)
+	if not isFinite(now) then
+		return false, "BadTime"
+	end
+	if not isInteger(index) or index < 1 or index > #BAITS then
+		return false, "BadIndex"
+	end
+	if profile.baits[index] then
+		return false, "AlreadyOwned"
+	end
+	if index ~= highestBait(profile) + 1 then
+		return false, "NotNext"
+	end
+	local price = priceOf(BAITS[index])
+	if not price then
+		return false, "Unavailable"
+	end
+	Profile.accrue(profile, now) -- bank what was earned before spending
+	if BigCash.compare(profile.coins, price) < 0 then
+		return false, "NotEnoughCoins"
+	end
+	profile.coins = BigCash.sub(profile.coins, price)
+	profile.baits[index] = true
+	profile.bait = index
+	local info = baitRecord(index)
+	profile.pearl = info.luck
+	return true, nil, info
+end
+
+-- use an OWNED bait. success: true, nil, { index, id, name, luck }
+-- failure: "BadIndex" | "NotOwned"
+function Profile.equipBait(profile, index)
+	if not isInteger(index) or index < 1 or index > #BAITS then
+		return false, "BadIndex"
+	end
+	if profile.baits[index] ~= true then
+		return false, "NotOwned"
+	end
+	local rec = baitRecord(index)
+	profile.bait = index
+	profile.pearl = rec.luck
+	return true, nil, { index = rec.index, id = rec.id, name = rec.name, luck = rec.luck }
+end
+
+-- The old shop routes are gone (phase 8). A pull-up bar is bought only through the gym's own
+-- Quote -> Buy(token) confirmation (the kit's GymSession, bound in LiftService), and chain reach
+-- is never sold: there is no buyChain. Always refuses with "Gone"; nothing is charged and nothing
+-- changes.
+function Profile.buyStation(_profile, _now)
+	return false, "Gone"
+end
+
+-- Buy the NEXT Cosmic rank with cash (the Cosmic rank test): ranks 1..3 in order, once each, at a
+-- recorded best landed depth of 650,000 / 1,500,000 / 3,200,000 m, with Cosmic Ocean unlocked.
+-- Settles at the OLD rate first (the rank changes the income of every Cosmic Ocean creature).
+-- `expect` (optional) = the rank the caller means to own afterwards: a repeat of a request that
+-- already went through is then refused ("AlreadyOwned") instead of buying a further rank.
+-- success: true, nil, { stage, multiplier, name, price }
+-- failure: "BadTime" | "Unavailable" (test off) | "BadIndex" | "AlreadyOwned" | "NotNext" |
+--          "MaxTier" (rank 3 is owned) | "NeedDepth" | "NotEnoughCoins"
+function Profile.buyCosmic(profile, now, expect)
+	if not isFinite(now) then
+		return false, "BadTime"
+	end
+	if not Config.cosmicTest() then
+		return false, "Unavailable"
+	end
+	local stage = savedStage(profile)
+	if expect ~= nil then
+		if not isInteger(expect) or expect < 1 or expect > #Income.cosmicCost then
+			return false, "BadIndex"
+		end
+		if expect <= stage then
+			return false, "AlreadyOwned"
+		end
+		if expect ~= stage + 1 then
+			return false, "NotNext" -- the previous rank comes first
+		end
+	end
+	local nextStage = stage + 1
+	local price = Income.cosmicCost[nextStage]
+	if not isCash(price) then
+		return false, "MaxTier"
+	end
+	Profile.accrue(profile, now) -- settle at the old rate before the rate changes
+	local best = isFinite(profile.bestLanded) and math.max(0, math.floor(profile.bestLanded)) or 0
+	if Profile.unlocked(profile) < #ZONES or Strength.eligible(best) < nextStage then
+		return false, "NeedDepth"
+	end
+	if BigCash.compare(profile.coins, price) < 0 then
+		return false, "NotEnoughCoins"
+	end
+	profile.coins = BigCash.sub(profile.coins, price)
+	profile.cosmicStage = nextStage
+	if type(profile.paid) ~= "table" then
+		profile.paid = { cosmic = {} }
+	end
+	if type(profile.paid.cosmic) ~= "table" then
+		profile.paid.cosmic = {}
+	end
+	profile.paid.cosmic["s" .. tostring(nextStage)] = price
+	return true, nil, {
+		stage = nextStage,
+		multiplier = COSMIC_X[nextStage],
+		name = "Cosmic " .. tostring(COSMIC_X[nextStage]) .. "x",
+		price = price,
+	}
+end
+
+-- A confirmed landing at `depth` metres: the depth record only ever rises (the Cosmic ranks read it).
+function Profile.recordLanding(profile, depth)
+	if not isFinite(depth) or depth < 0 then
+		return false, "BadArguments"
+	end
+	depth = math.floor(depth)
+	if not isFinite(profile.bestLanded) or depth > profile.bestLanded then
+		profile.bestLanded = depth
+	end
+	return true
+end
+
+-- pick the zone to fish: an unlocked zone index, or nil for "the deepest I can reach".
+-- Picking the deepest unlocked zone is the same as nil (the choice then follows new unlocks).
+-- success: true, nil, zoneIndex (the zone the next lift fishes)
+-- failure: "BadIndex" | "ZoneLocked"
+function Profile.setZone(profile, index)
+	if index ~= nil then
+		if not isInteger(index) or index < 1 or index > #ZONES then
+			return false, "BadIndex"
+		end
+		local unlocked = Profile.unlocked(profile)
+		if index > unlocked then
+			return false, "ZoneLocked"
+		end
+		if index == unlocked then
+			index = nil
+		end
+	end
+	profile.zoneChoice = index
+	return true, nil, (Profile.fishing(profile))
+end
+
+function Profile.addStrength(profile, amount)
+	if not isInteger(amount) or amount < 1 then
+		return false, "BadArguments"
+	end
+	profile.strength = profile.strength + amount
+	return true
+end
+
+-- Studio preview: set Strength to a clamped integer 0..MAX_STRENGTH (a zone choice that is no
+-- longer an earlier unlocked zone is dropped)
+function Profile.setStrength(profile, value)
+	if not isFinite(value) then
+		return false, "BadArguments"
+	end
+	profile.strength = math.clamp(math.floor(value + 0.5), 0, Profile.MAX_STRENGTH)
+	local choice = profile.zoneChoice
+	if choice ~= nil and not (isInteger(choice) and choice >= 1 and choice < Profile.unlocked(profile)) then
+		profile.zoneChoice = nil
+	end
+	return true
+end
+
+-- Studio preview: own the pull-up bar with a clamped id 1..15 (no cash involved; Strength, the
+-- training level and its XP stay as they are)
+function Profile.setStation(profile, value)
+	if not isFinite(value) or type(profile.gym) ~= "table" then
+		return false, "BadArguments"
+	end
+	profile.gym.barId = math.clamp(math.floor(value + 0.5), 1, #BARS)
+	return true
+end
+
+-- Studio preview: set the wallet (earning restarts at `now`, the remainder is dropped). `value` is
+-- a canonical digit string of up to MAX_COIN_DIGITS digits (exact), or a number (floored and
+-- clamped to 0..MAX_COINS, the largest whole number a Luau number holds exactly).
+function Profile.setCoins(profile, now, value)
+	if not isFinite(now) then
+		return false, "BadArguments"
+	end
+	local coins = nil
+	if type(value) == "string" then
+		if not isCash(value) or #value > Profile.MAX_COIN_DIGITS then
+			return false, "BadArguments"
+		end
+		coins = value
+	elseif isFinite(value) then
+		coins = BigCash.fromSafeInteger(math.clamp(math.floor(value), 0, Profile.MAX_COINS))
+	else
+		return false, "BadArguments"
+	end
+	Profile.accrue(profile, now)
+	profile.coins = coins
+	profile.milli = 0
+	return true
+end
+
+-- Studio preview: set the shown training level to a clamped whole number 1..MAX_GYM_LEVEL; the XP
+-- meter starts again at 0. No cash, no Strength and no bar involved.
+function Profile.setGymLevel(profile, value)
+	if not isFinite(value) or type(profile.gym) ~= "table" then
+		return false, "BadArguments"
+	end
+	profile.gym.level = math.clamp(math.floor(value + 0.5), 1, Profile.MAX_GYM_LEVEL)
+	profile.gym.xp = 0
+	return true
+end
+
+-- Studio preview: own Cosmic rank 0..3 (clamped; no cash involved). Settles at the old rate first.
+function Profile.setCosmic(profile, now, value)
+	if not isFinite(value) or not isFinite(now) then
+		return false, "BadArguments"
+	end
+	Profile.accrue(profile, now)
+	profile.cosmicStage = math.clamp(math.floor(value + 0.5), 0, #Income.cosmicCost)
+	return true
+end
+
+-- count a committed catch in the journal
+function Profile.recordCatch(profile, speciesId)
+	if not speciesRecord(speciesId) then
+		return false, "UnknownSpecies"
+	end
+	profile.log[speciesId] = (profile.log[speciesId] or 0) + 1
+	profile.catches = profile.catches + 1
+	return true
+end
+
+----------------------------------------------------------------------------------------
+-- phase 5: luck, trails, Mini Buddies, passes, paid state, saving
+----------------------------------------------------------------------------------------
+
+-- The luck of a lift before timing: the equipped bait's luck x tide x the depth luck at `depth`
+-- (default: the depth the next lift fishes; tide is 1 in this build). Never below 1, not capped.
+function Profile.normalLuck(profile, depth, tide)
+	if not isFinite(depth) then
+		local _, fishDepth = Profile.fishing(profile)
+		depth = fishDepth
+	end
+	return CatchMath.normalLuck(profile.pearl, depth, tide)
+end
+
+-- The luck values a lift of this profile can use (the snapshot's `luck` table):
+--   bait     the equipped bait's luck
+--   depth    CatchMath.depthLuck at `depth` (default: the depth the next lift fishes)
+--   normal   min(1000, bait x tide x depth)          an ordinary lift
+--   perfect  min(1000, bait x tide x depth x 1.5)    an ordinary lift released on a Perfect
+--   boosted  min(100000, bait x tide x depth x 100)  a paid 100x Luck Slam (no Perfect)
+function Profile.luck(profile, depth, tide)
+	if not isFinite(depth) then
+		local _, fishDepth = Profile.fishing(profile)
+		depth = fishDepth
+	end
+	local normal = CatchMath.normalLuck(profile.pearl, depth, tide)
+	return {
+		bait = profile.pearl,
+		depth = CatchMath.depthLuck(depth),
+		normal = LuckyOdds.Multiplier(normal, false, false),
+		perfect = LuckyOdds.Multiplier(normal, true, false),
+		boosted = LuckyOdds.Multiplier(normal, false, true),
+	}
+end
+
+function Profile.trailCount()
+	return #TRAILS
+end
+
+-- copy of a trail: { id, name, price (digit string) }, or nil
+function Profile.trailAt(id)
+	local rec = type(id) == "string" and trailById[id] or nil
+	if not rec then
+		return nil
+	end
+	return { id = rec.id, name = rec.name, price = priceOf(rec) or "0" }
+end
+
+function Profile.ownsTrail(profile, id)
+	return type(id) == "string" and type(profile.trails) == "table" and profile.trails.owned[id] == true
+end
+
+-- buy a lift trail with cash (any order, one time each) and equip it.
+-- success: true, nil, { id, name, price }
+-- failure: "BadTime" | "BadTrail" | "AlreadyOwned" | "Unavailable" | "NotEnoughCoins"
+function Profile.buyTrail(profile, now, id)
+	if not isFinite(now) then
+		return false, "BadTime"
+	end
+	local rec = type(id) == "string" and trailById[id] or nil
+	if not rec then
+		return false, "BadTrail"
+	end
+	if profile.trails.owned[id] then
+		return false, "AlreadyOwned"
+	end
+	local price = priceOf(rec)
+	if not price then
+		return false, "Unavailable"
+	end
+	Profile.accrue(profile, now) -- bank what was earned before spending
+	if BigCash.compare(profile.coins, price) < 0 then
+		return false, "NotEnoughCoins"
+	end
+	profile.coins = BigCash.sub(profile.coins, price)
+	profile.trails.owned[id] = true
+	profile.trails.equipped = id
+	return true, nil, { id = rec.id, name = rec.name, price = price }
+end
+
+-- use an owned trail, or none (id = nil). success: true, nil, { id, name } | nil
+-- failure: "BadTrail" | "NotOwned"
+function Profile.equipTrail(profile, id)
+	if id == nil then
+		profile.trails.equipped = nil
+		return true, nil, nil
+	end
+	local rec = type(id) == "string" and trailById[id] or nil
+	if not rec then
+		return false, "BadTrail"
+	end
+	if profile.trails.owned[id] ~= true then
+		return false, "NotOwned"
+	end
+	profile.trails.equipped = id
+	return true, nil, { id = rec.id, name = rec.name }
+end
+
+-- saved 100x slam charges
+function Profile.charges(profile)
+	local bucket = profile.LuckyShop
+	if type(bucket) == "table" and isInteger(bucket.charges) and bucket.charges > 0 then
+		return bucket.charges
+	end
+	return 0
+end
+
+-- how many of a Mini Buddy the player has won
+function Profile.miniCount(profile, miniId)
+	local bucket = profile.LuckyShop
+	if type(bucket) ~= "table" or type(bucket.minis) ~= "table" or type(miniId) ~= "string" then
+		return 0
+	end
+	local count = bucket.minis[miniId]
+	if isInteger(count) and count > 0 then
+		return count
+	end
+	return 0
+end
+
+-- let an owned Mini Buddy follow the player, or none (miniId = nil). Cosmetic only.
+-- success: true, nil, { id, creatureId, name } | nil      failure: "BadMini" | "NotOwned"
+function Profile.equipMini(profile, miniId)
+	if miniId == nil then
+		profile.equippedMini = nil
+		return true, nil, nil
+	end
+	local rec = type(miniId) == "string" and LuckyOdds.minis[miniId] or nil
+	if not rec then
+		return false, "BadMini"
+	end
+	if Profile.miniCount(profile, miniId) < 1 then
+		return false, "NotOwned"
+	end
+	profile.equippedMini = miniId
+	return true, nil, { id = rec.id, creatureId = rec.creatureId, name = rec.name }
+end
+
+function Profile.hasPass(profile, key)
+	return hasPass(profile, key)
+end
+
+-- tank capacity: Config.tuning.slots, +3 with the `space` pass. Grows at once; only shrinks by
+-- dropping EMPTY slots at the end (a creature is never removed).
+local function resizeSlots(profile)
+	local target = T.slots + (hasPass(profile, "space") and EXTRA_SLOTS or 0)
+	while #profile.slots < target do
+		table.insert(profile.slots, false)
+	end
+	while #profile.slots > target and profile.slots[#profile.slots] == false do
+		table.remove(profile.slots)
+	end
+end
+
+-- record whether a game pass is owned. Accrues first (the `rich` pass changes the earning rate).
+-- success: true      failure: "BadArguments" | "BadTime"
+function Profile.setPass(profile, now, key, owned)
+	if type(owned) ~= "boolean" or type(key) ~= "string" or table.find(PASS_KEYS, key) == nil then
+		return false, "BadArguments"
+	end
+	if not isFinite(now) then
+		return false, "BadTime"
+	end
+	if type(profile.passes) ~= "table" then
+		profile.passes = {}
+	end
+	if (profile.passes[key] == true) == owned then
+		return true
+	end
+	Profile.accrue(profile, now) -- old rate first
+	profile.passes[key] = owned
+	if key == "space" then
+		resizeSlots(profile)
+	end
+	return true
+end
+
+-- Studio preview: set the saved 100x slam charges to a clamped whole number 0..9999
+function Profile.setCharges(profile, value)
+	if not isFinite(value) then
+		return false, "BadArguments"
+	end
+	if type(profile.LuckyShop) ~= "table" then
+		profile.LuckyShop = { charges = 0, minis = {}, receipts = {} }
+	end
+	profile.LuckyShop.charges = math.clamp(math.floor(value + 0.5), 0, 9999)
+	return true
+end
+
+-- Studio preview: back to a new profile IN PLACE (the Store owns the table, so it is never
+-- replaced). Purchase history (receipts, the last boosted result, the serial) is kept; everything
+-- else starts again.
+function Profile.reset(profile, now)
+	local fresh = Profile.new(now)
+	local bucket = profile.LuckyShop
+	if type(bucket) == "table" then
+		if type(bucket.receipts) == "table" then
+			fresh.LuckyShop.receipts = bucket.receipts
+		end
+		fresh.LuckyShop.last = bucket.last
+	end
+	if type(profile.cashReceipts) == "table" then
+		fresh.cashReceipts = profile.cashReceipts
+	end
+	if isInteger(profile.serial) and profile.serial > 0 then
+		fresh.serial = profile.serial
+	end
+	for key in pairs(profile) do
+		profile[key] = nil
+	end
+	for key, value in pairs(fresh) do
+		profile[key] = value
+	end
+	return true
+end
+
+-- hand out the next boosted-slam serial (durable with the profile, only ever rises)
+function Profile.nextSerial(profile)
+	local last = 0
+	if isInteger(profile.serial) and profile.serial > 0 then
+		last = profile.serial
+	end
+	local bucket = profile.LuckyShop
+	if type(bucket) == "table" and type(bucket.last) == "table" and isInteger(bucket.last.serial) and bucket.last.serial > last then
+		last = bucket.last.serial
+	end
+	profile.serial = last + 1
+	return profile.serial
+end
+
+-- hand out the uid of a specimen that was just caught (it keeps it when it is docked)
+function Profile.newUid(profile)
+	local uid = profile.nextUid
+	profile.nextUid = uid + 1
+	return uid
+end
+
+-- put a caught creature where it belongs without asking: the first empty slot, else release it
+-- for cash. `extra` = { size, mutation, uid } of the specimen.
+-- success: true, nil, "Docked" | "Released", slotIndex | payout (digit string)
+function Profile.settleCatch(profile, now, speciesId, extra)
+	if not speciesRecord(speciesId) then
+		return false, "UnknownSpecies"
+	end
+	if uidDocked(profile, extra) then
+		return false, "DuplicateSpecimen" -- it is in the tank already: neither docked again nor paid out
+	end
+	local slot = Profile.firstEmptySlot(profile)
+	if slot then
+		local ok = Profile.dock(profile, now, slot, speciesId, extra)
+		if ok then
+			return true, nil, "Docked", slot
+		end
+	end
+	local ok, reason, coins = Profile.release(profile, now, speciesId, extra)
+	if ok then
+		return true, nil, "Released", coins
+	end
+	return false, reason
+end
+
+-- a committed catch that was never docked or released (the player left, the server stopped):
+-- settle it now. Returns "Docked" | "Released", slotIndex | coins, speciesId; or nil when there was none.
+function Profile.settlePending(profile, now)
+	local pending = profile.pendingCatch
+	profile.pendingCatch = nil
+	if type(pending) ~= "table" then
+		return nil
+	end
+	local ok, _, kind, value = Profile.settleCatch(profile, now, pending.speciesId, pending)
+	if not ok then
+		return nil
+	end
+	return kind, value, pending.speciesId
+end
+
+-- a verified cash pack: add the cash (`coins`, a digit string) and remember the purchase, once.
+-- Run inside Store.atomic.
+-- success: true, nil, granted (false when this purchase was already granted)
+function Profile.grantCash(profile, purchaseId, key, productId, coins)
+	if type(purchaseId) ~= "string" or #purchaseId == 0 or not isCash(coins) or coins == "0" then
+		return false, "BadArguments"
+	end
+	if type(profile.cashReceipts) ~= "table" then
+		profile.cashReceipts = {}
+	end
+	if profile.cashReceipts[purchaseId] ~= nil then
+		return true, nil, false
+	end
+	profile.coins = BigCash.add(profile.coins, coins)
+	profile.cashReceipts[purchaseId] = { key = key, productId = productId, coins = coins }
+	return true, nil, true
+end
+
+----------------------------------------------------------------------------------------
+-- migration. Store runs it through its versioned hook (LiftService.storeOptions) and
+-- Profile.restore runs it again for anything that is not marked with the current schema, so it is
+-- IDEMPOTENT: a converted profile is returned untouched, nothing is ever granted or converted
+-- twice, and nothing is erased. Works on `data` in place and returns it. `say(text)` receives the
+-- one warning of an unconvertible balance (default: warn).
+-- Schema 1 -> 2 (saves made before phase 7: numeric coins + carry, frozen slot rates):
+--   * wallet: `coins` (whole) + `carry` (fraction) -> Cash.fromLegacy: digit string + thousandths,
+--     rounded DOWN. A balance that is not a finite number from 0 to below 2^53 is NOT converted:
+--     the old values stay in `legacyCoins` for review and the wallet starts at "0".
+--   * slots / pending catch: size "Standard", mutation "Natural" when missing; the frozen numeric
+--     `rate` is dropped (income is recalculated).
+--   * `cosmicStage` 0. `bestLanded`: the current landing depth.
+--   * cash-pack history: amounts become digit strings.
+-- Schema 2 -> 3 (phase 8, the manual gym): Profile.migrateGym
+--   * `gym = { schema = 1, barId, level = 1, xp = 0 }` when missing. `barId` = the saved
+--     `stationLevel` 1..15, the station that was BOUGHT WITH CASH before phase 7 (phase 7 kept the
+--     field as saved and never changed it by itself), else 1. The tier the automatic phase 7 code
+--     showed was never saved and is never treated as a purchase or as a level.
+--   * Strength, the wallet, fish, passes and the depth record are untouched.
+--   * `chainIndex` and `paid.chain` (the paid chain of phase 7) stay in the save exactly as they
+--     are: never read, never refunded, never converted.
+----------------------------------------------------------------------------------------
+local function reviewValue(value)
+	if type(value) == "number" then
+		if isFinite(value) then
+			return value
+		end
+		return tostring(value) -- "inf" / "nan": a data store cannot hold those as numbers
+	elseif type(value) == "string" then
+		return string.sub(value, 1, 200)
+	elseif type(value) == "boolean" then
+		return value
+	elseif value == nil then
+		return nil
+	end
+	return "<" .. type(value) .. ">"
+end
+
+-- the pull-up bar a save has PAID for: `stationLevel` (stations were bought with cash before phase 7;
+-- phase 7 kept the field as saved and never changed it by itself), else the free bar
+local function purchasedBar(data)
+	local level = data.stationLevel
+	if isInteger(level) and level >= 1 and BARS[level] then
+		return level
+	end
+	return 1
+end
+
+-- Schema 2 -> 3: give a save its gym state, once. An existing `gym` is never touched (it is
+-- validated by Profile.restore), so running this again changes nothing.
+function Profile.migrateGym(data)
+	if type(data) ~= "table" or data.gym ~= nil then
+		return data
+	end
+	data.gym = { schema = 1, barId = purchasedBar(data), level = 1, xp = 0 }
+	return data
+end
+
+function Profile.migrate(data, say)
+	if type(data) ~= "table" or data.schema == Profile.SCHEMA then
+		return data
+	end
+	if data.schema ~= 2 then
+		-- schema 1 -> 2 (below): everything inside this block is the phase 7 conversion
+
+	-- the wallet: an old save holds a NUMBER (missing = a new player). Anything else, a digit
+	-- string included, is not a balance this code can vouch for: it is kept for review.
+	do
+		local whole, milli, ok = "0", 0, true
+		if data.coins ~= nil then
+			whole, milli, ok = Cash.fromLegacy(data.coins)
+		end
+		if ok then
+			local carry = data.carry
+			if isFinite(carry) and carry >= 0 and carry < 1 then
+				milli = milli + math.floor(carry * 1000) -- thousandths, rounded down
+			end
+			if milli >= 1000 then
+				whole = BigCash.add(whole, "1")
+				milli = milli - 1000
+			end
+			data.coins, data.milli = whole, milli
+		else
+			data.legacyCoins = { coins = reviewValue(data.coins), carry = reviewValue(data.carry) }
+			data.coins, data.milli = "0", 0
+			(say or warn)("[Profile] a saved balance could not be converted exactly (" .. tostring(data.legacyCoins.coins) .. "): it is kept in legacyCoins for review and the wallet starts at 0")
+		end
+	end
+	data.carry = nil
+
+	-- creatures: variants, no frozen rate
+	if type(data.slots) == "table" then
+		for _, slot in pairs(data.slots) do
+			if type(slot) == "table" then
+				slot.size = sizeOf(slot.size)
+				slot.mutation = mutationOf(slot.mutation)
+				slot.rate = nil
+			end
+		end
+	end
+	if type(data.pendingCatch) == "table" then
+		data.pendingCatch.size = sizeOf(data.pendingCatch.size)
+		data.pendingCatch.mutation = mutationOf(data.pendingCatch.mutation)
+	end
+
+	-- Cosmic rank, depth record (a chain index is neither created nor read any more)
+	local strength = (isInteger(data.strength) and data.strength >= 0) and data.strength or 0
+	local landing = CatchMath.depthForStrength(strength)
+	if not (data.cosmicStage == 0 or data.cosmicStage == 1 or data.cosmicStage == 2 or data.cosmicStage == 3) then
+		data.cosmicStage = 0
+	end
+	if not (isFinite(data.bestLanded) and data.bestLanded >= 0) then
+		local landed = (isInteger(data.catches) and data.catches >= 1) or data.firstDockDone == true
+		data.bestLanded = landed and math.floor(landing) or 0
+	end
+
+	-- purchase history: cash amounts as digit strings
+	if type(data.cashReceipts) == "table" then
+		for _, record in pairs(data.cashReceipts) do
+			if type(record) == "table" and not isCash(record.coins) then
+				local amount, _, ok = Cash.fromLegacy(record.coins)
+				if ok then
+					record.coins = amount
+				else
+					record.legacyCoins = reviewValue(record.coins)
+					record.coins = "0"
+				end
+			end
+		end
+	end
+
+		data.schema = 2
+	end
+
+	-- schema 2 -> 3: the manual gym
+	Profile.migrateGym(data)
+	data.schema = Profile.SCHEMA
+	return data
+end
+
+-- where the one warning of an unconvertible balance goes when the game itself migrates a save
+-- (tests point it at a collector)
+Profile.migrationWarn = warn
+
+-- Store's versioned hook: [fromVersion] = function(data) -> data (each runs the whole idempotent chain)
+local function migrateSave(data)
+	return Profile.migrate(data, Profile.migrationWarn)
+end
+Profile.migrations = {
+	[1] = migrateSave, -- before phase 7: numeric coins
+	[2] = migrateSave, -- phase 7: no gym yet
+}
+
+-- Turn loaded data into a valid profile for this build (Store calls it after a load). Everything
+-- is checked field by field; unknown creatures, trails and minis are dropped; receipts and the
+-- last boosted result are kept exactly as saved. Throws when `data` is not a table.
+function Profile.restore(data, now)
+	if type(data) ~= "table" then
+		error("saved profile is not a table", 0)
+	end
+	if data.schema ~= Profile.SCHEMA then
+		data = Profile.migrate(deepCopy(data), Profile.migrationWarn) -- an older save: converted once (see Profile.migrate)
+	end
+	local p = Profile.new(now)
+	if isInteger(data.strength) and data.strength >= 0 then
+		p.strength = data.strength
+	end
+	if isCash(data.coins) then
+		p.coins = data.coins
+	end
+	if isInteger(data.milli) and data.milli >= 0 and data.milli < 1000 then
+		p.milli = data.milli
+	end
+	if data.legacyCoins ~= nil then
+		p.legacyCoins = deepCopy(data.legacyCoins) -- an unconverted old balance, kept for review
+	end
+	if data.chainIndex ~= nil then
+		p.chainIndex = reviewValue(data.chainIndex) -- the paid chain of phase 7: inert, kept as saved, never read
+	end
+	if data.cosmicStage == 1 or data.cosmicStage == 2 or data.cosmicStage == 3 then
+		p.cosmicStage = data.cosmicStage
+	end
+	if isFinite(data.bestLanded) and data.bestLanded >= 0 then
+		p.bestLanded = math.floor(data.bestLanded)
+	end
+	if type(data.paid) == "table" then
+		if type(data.paid.cosmic) == "table" then
+			for key, price in pairs(data.paid.cosmic) do
+				if type(key) == "string" and isCash(price) then
+					p.paid.cosmic[key] = price
+				end
+			end
+		end
+		if type(data.paid.chain) == "table" then
+			-- what was paid for chain links in phase 7: inert history (never read by the game, never
+			-- refunded or converted here), kept for a later decision
+			local history = {}
+			for key, price in pairs(data.paid.chain) do
+				if type(key) == "string" and isCash(price) then
+					history[key] = price
+				end
+			end
+			if next(history) ~= nil then
+				p.paid.chain = history
+			end
+		end
+	end
+	if type(data.baits) == "table" then
+		for i = 2, #BAITS do
+			if data.baits[i] == true and p.baits[i - 1] == true then
+				p.baits[i] = true
+			end
+		end
+	end
+	if isInteger(data.bait) and p.baits[data.bait] == true then
+		p.bait = data.bait
+	end
+	p.pearl = luckOf(BAITS[p.bait])
+	if isInteger(data.stationLevel) and LEVELS[data.stationLevel] then
+		p.stationLevel = data.stationLevel -- a station bought before phase 7: kept as saved (Profile.migrateGym reads it once)
+	end
+	-- the gym: exactly as saved. A save without one gets it here by the rule of Profile.migrateGym.
+	-- GymSession.initialize validates what is there and throws on anything it cannot vouch for, so a
+	-- broken gym save is never reset or overwritten (Store then leaves the stored profile untouched).
+	p.gym = nil
+	if data.gym ~= nil then
+		local saved = type(data.gym) == "table" and data.gym or {}
+		p.gym = { schema = saved.schema, barId = saved.barId, level = saved.level, xp = saved.xp }
+	end
+	GymSession.initialize(Profile.gymView(p), purchasedBar(data))
+	if type(data.passes) == "table" then
+		for _, key in ipairs(PASS_KEYS) do
+			p.passes[key] = data.passes[key] == true
+		end
+	end
+	resizeSlots(p)
+
+	-- the tank: names and tiers come from the current catalogue, uids are handed out again (so no
+	-- uid can ever be in two slots); size and mutation are kept, income is recalculated
+	if type(data.slots) == "table" then
+		local highest = 0
+		for index, slot in pairs(data.slots) do
+			if isInteger(index) and index >= 1 and index <= 64 and type(slot) == "table" and speciesRecord(slot.speciesId) and index > highest then
+				highest = index
+			end
+		end
+		while #p.slots < highest do
+			table.insert(p.slots, false) -- never drop a creature (a pass that is not seen any more)
+		end
+		for index = 1, highest do
+			local slot = data.slots[index]
+			local species = type(slot) == "table" and speciesRecord(slot.speciesId) or nil
+			if species then
+				local entry = makeEntry(p, species, { size = slot.size, mutation = slot.mutation })
+				entry.pinned = slot.pinned == true
+				p.slots[index] = entry
+				p.firstDockDone = true
+			end
+		end
+	end
+	if type(data.log) == "table" then
+		for speciesId, count in pairs(data.log) do
+			if speciesRecord(speciesId) and isInteger(count) and count >= 1 then
+				p.log[speciesId] = count
+			end
+		end
+	end
+	if isInteger(data.catches) and data.catches >= 0 then
+		p.catches = data.catches
+	end
+	if data.firstDockDone == true then
+		p.firstDockDone = true
+	end
+	if isInteger(data.zoneChoice) and data.zoneChoice >= 1 and data.zoneChoice < Profile.unlocked(p) then
+		p.zoneChoice = data.zoneChoice
+	end
+
+	if type(data.trails) == "table" then
+		if type(data.trails.owned) == "table" then
+			for id, owned in pairs(data.trails.owned) do
+				if owned == true and trailById[id] then
+					p.trails.owned[id] = true
+				end
+			end
+		end
+		if p.trails.owned[data.trails.equipped] == true then
+			p.trails.equipped = data.trails.equipped
+		end
+	end
+
+	local bucket = data.LuckyShop
+	if type(bucket) == "table" then
+		if isInteger(bucket.charges) and bucket.charges >= 0 then
+			p.LuckyShop.charges = bucket.charges
+		end
+		if type(bucket.minis) == "table" then
+			for miniId, count in pairs(bucket.minis) do
+				if type(miniId) == "string" and LuckyOdds.minis[miniId] and isInteger(count) and count >= 1 then
+					p.LuckyShop.minis[miniId] = count
+				end
+			end
+		end
+		if type(bucket.receipts) == "table" then
+			p.LuckyShop.receipts = deepCopy(bucket.receipts) -- purchase history is never dropped
+		end
+		if type(bucket.last) == "table" and isInteger(bucket.last.serial) then
+			p.LuckyShop.last = deepCopy(bucket.last)
+		end
+	end
+	if Profile.miniCount(p, data.equippedMini) >= 1 then
+		p.equippedMini = data.equippedMini
+	end
+	if type(data.cashReceipts) == "table" then
+		p.cashReceipts = deepCopy(data.cashReceipts)
+	end
+	if isInteger(data.serial) and data.serial >= 0 then
+		p.serial = data.serial
+	end
+	if p.LuckyShop.last and p.LuckyShop.last.serial > p.serial then
+		p.serial = p.LuckyShop.last.serial
+	end
+	if type(data.pendingCatch) == "table" and speciesRecord(data.pendingCatch.speciesId) then
+		p.pendingCatch = {
+			speciesId = data.pendingCatch.speciesId,
+			serial = isInteger(data.pendingCatch.serial) and data.pendingCatch.serial or nil,
+			boosted = data.pendingCatch.boosted == true,
+			size = sizeOf(data.pendingCatch.size),
+			mutation = mutationOf(data.pendingCatch.mutation),
+			uid = Profile.newUid(p),
+		}
+	end
+	return p
+end
+
+-- Store calls this when the data store holds a write of ours that this server never saw confirmed
+-- (a lost acknowledgement). `base` is a copy of the live profile, `stored` what the store holds.
+-- Paid state that only the store knows about is folded into `base`; everything else stays as it
+-- is in `base`. Safe to call when nothing is new (then nothing changes). Returns base.
+--   * LuckyShop bucket: taken from `stored` when it knows a receipt or a boosted serial that
+--     `base` does not (the bucket only ever changes inside Store.atomic, so it is then strictly newer);
+--     the catch of such a boosted slam is counted and left as `pendingCatch` (or settled at once
+--     when another catch is already pending).
+--   * cash packs: receipts unknown to `base` are added with their cash (exact).
+--   * a Cosmic rank the store has and `base` has not (a purchase whose acknowledgement was
+--     lost): taken over, and what the store says was paid for it is debited (never below zero),
+--     so the purchase is neither lost nor free.
+--   * the gym (bar, level, xp) and the old chain fields are never taken from `stored`: a bar is
+--     bought on the live profile itself (debit and bar together), so `base` is never behind.
+function Profile.reconcile(base, stored)
+	if type(stored) ~= "table" then
+		return base
+	end
+	if type(base.LuckyShop) ~= "table" then
+		base.LuckyShop = { charges = 0, minis = {}, receipts = {} }
+	end
+	local mine = base.LuckyShop
+	local theirs = stored.LuckyShop
+	if type(theirs) == "table" then
+		local mySerial = (type(mine.last) == "table" and isInteger(mine.last.serial)) and mine.last.serial or 0
+		local theirSerial = (type(theirs.last) == "table" and isInteger(theirs.last.serial)) and theirs.last.serial or 0
+		local ahead = theirSerial > mySerial
+		if not ahead and type(theirs.receipts) == "table" then
+			for purchaseId in pairs(theirs.receipts) do
+				if type(mine.receipts) ~= "table" or mine.receipts[purchaseId] == nil then
+					ahead = true
+					break
+				end
+			end
+		end
+		if ahead then
+			base.LuckyShop = deepCopy(theirs)
+			if theirSerial > mySerial then
+				local speciesId = theirs.last.id
+				if speciesRecord(speciesId) then
+					Profile.recordCatch(base, speciesId)
+					-- the size and mutation rolled for that slam were saved with it
+					local saved = stored.pendingCatch
+					local same = type(saved) == "table" and saved.serial == theirSerial
+					local specimen = {
+						speciesId = speciesId,
+						serial = theirSerial,
+						boosted = true,
+						size = sizeOf(same and saved.size or nil),
+						mutation = mutationOf(same and saved.mutation or nil),
+						uid = Profile.newUid(base),
+					}
+					if base.pendingCatch == nil then
+						base.pendingCatch = specimen
+					else
+						Profile.settleCatch(base, base.lastAccrue, speciesId, specimen)
+					end
+				end
+				if not isInteger(base.serial) or base.serial < theirSerial then
+					base.serial = theirSerial
+				end
+			end
+		end
+	end
+	if type(stored.cashReceipts) == "table" then
+		if type(base.cashReceipts) ~= "table" then
+			base.cashReceipts = {}
+		end
+		for purchaseId, record in pairs(stored.cashReceipts) do
+			if base.cashReceipts[purchaseId] == nil and type(record) == "table" then
+				base.cashReceipts[purchaseId] = deepCopy(record)
+				if isCash(record.coins) then
+					base.coins = BigCash.add(base.coins, record.coins)
+				end
+			end
+		end
+	end
+
+	-- a Cosmic rank bought in a write whose answer never arrived
+	if type(base.paid) ~= "table" then
+		base.paid = { cosmic = {} }
+	end
+	local function takeOver(field, group, prefix, mine, theirs)
+		if not (isInteger(theirs) and theirs > mine) then
+			return
+		end
+		if type(base.paid[group]) ~= "table" then
+			base.paid[group] = {}
+		end
+		local records = type(stored.paid) == "table" and type(stored.paid[group]) == "table" and stored.paid[group] or {}
+		for step = mine + 1, theirs do
+			local key = prefix .. tostring(step)
+			local price = records[key]
+			if isCash(price) and base.paid[group][key] == nil then
+				base.paid[group][key] = price
+				if BigCash.compare(base.coins, price) >= 0 then
+					base.coins = BigCash.sub(base.coins, price)
+				else
+					base.coins = "0"
+				end
+			end
+		end
+		base[field] = theirs
+	end
+	if stored.cosmicStage == 1 or stored.cosmicStage == 2 or stored.cosmicStage == 3 then
+		takeOver("cosmicStage", "cosmic", "s", savedStage(base), stored.cosmicStage)
+	end
+	if isFinite(stored.bestLanded) and (not isFinite(base.bestLanded) or stored.bestLanded > base.bestLanded) then
+		base.bestLanded = math.floor(stored.bestLanded)
+	end
+	return base
+end
+
+-- old names (phase 2 called the pull-up station a "rig")
+Profile.rigCount = Profile.stationCount
+Profile.rigAt = Profile.stationAt
+Profile.rigInfo = Profile.stationInfo
+Profile.nextRig = Profile.nextStation
+Profile.buyRig = Profile.buyStation
+
+----------------------------------------------------------------------------------------
+-- the `snapshot` table of the contract. Does not mutate the profile.
+-- extras = { state = "Idle"|"Charging"|"Pending", pending = result | nil, studio = boolean }
+----------------------------------------------------------------------------------------
+function Profile.snapshot(profile, now, extras)
+	extras = extras or {}
+	if not isFinite(now) then
+		now = profile.lastAccrue
+	end
+
+	local strength = profile.strength
+	local reach, rawDepth = Profile.reach(profile) -- the landing depth (2 x Strength, at least 10 m), 2 x Strength
+	local unlocked = Profile.zoneIndexForDepth(reach)
+	local zoneIndex, fishDepth = Profile.fishing(profile)
+	local coins, milli = Profile.walletAt(profile, now) -- settled up to `now` (nothing is changed)
+	local zoneChoice = nil
+	if zoneIndex ~= unlocked then
+		zoneChoice = zoneIndex
+	end
+
+	local station = Profile.stationInfo(profile)
+	local nextStation = Profile.nextStation(profile)
+	local nextRig = deepCopy(nextStation)
+
+	-- phase 5
+	local luck = Profile.luck(profile, fishDepth)
+	local minis = {}
+	for _, mini in ipairs(LuckyOdds.minis) do
+		local count = Profile.miniCount(profile, mini.id)
+		if count > 0 then
+			minis[mini.id] = count
+		end
+	end
+	local passes = {}
+	for _, key in ipairs(PASS_KEYS) do
+		passes[key] = hasPass(profile, key)
+	end
+	local trailsOwned = {}
+	for id, owned in pairs(profile.trails.owned) do
+		if owned == true then
+			trailsOwned[id] = true
+		end
+	end
+
+	-- the slam bar: `gate` / `repsToGate` describe the NEXT SLAM BAR (cosmetic; the next zone is `nextZone`)
+	local levelInfo = Profile.levelInfo(strength)
+	local gateInfo = nil
+	if levelInfo.nextAt then
+		gateInfo = {
+			name = levelInfo.nextName,
+			depth = levelInfo.nextAt * T.metersPerStrength,
+			level = levelInfo.index + 1,
+			at = levelInfo.nextAt,
+		}
+	end
+
+	local baitsOwned = {}
+	for i = 1, highestBait(profile) do
+		baitsOwned[i] = true
+	end
+	local nextBait = Profile.nextBait(profile)
+	if nextBait then
+		nextBait = { index = nextBait.index, name = nextBait.name, price = nextBait.price, luck = nextBait.luck }
+	end
+
+	local slots = {}
+	for i = 1, #profile.slots do
+		local slot = profile.slots[i]
+		if slot then
+			slots[i] = {
+				uid = slot.uid,
+				speciesId = slot.speciesId,
+				name = slot.name,
+				rate = Profile.slotRate(profile, i), -- digit string: this creature's own $/s right now
+				tier = slot.tier,
+				pinned = slot.pinned,
+				size = sizeOf(slot.size),
+				mutation = mutationOf(slot.mutation),
+			}
+		else
+			slots[i] = false
+		end
+	end
+
+	local log = {}
+	for speciesId, count in pairs(profile.log) do
+		log[speciesId] = count
+	end
+
+	return {
+		serverTime = now,
+		strength = strength,
+		depth = reach, -- the landing depth: 2 x Strength (never less than 10 m). Cash never changes it.
+		rawDepth = rawDepth, -- 2 x Strength, exactly
+		fishDepth = fishDepth, -- how deep the next lift dives (less than `depth` only with a zoneChoice)
+		coins = coins, -- the wallet at serverTime: whole dollars, a digit string
+		milli = milli, -- ... and the thousandths still owed, 0..999
+		rate = Profile.totalRate(profile), -- tank $/s, passes included, a digit string. The live balance
+		-- on the client is Cash.settle(coins, rate, msSinceThisSnapshot, milli).
+		cosmic = Profile.cosmicInfo(profile, coins), -- { enabled, stage, multiplier, bestDepth, next = { stage, multiplier, price, needDepth, depthOk, canBuy } | nil }
+		pearl = profile.pearl, -- = the equipped bait's luck
+		luck = luck, -- { bait, depth, normal, perfect, boosted }: the luck the next lift can use (Profile.luck)
+		lucky = {
+			charges = Profile.charges(profile), -- saved 100x slam charges
+			minis = minis, -- { [miniId] = count }
+			equippedMini = profile.equippedMini, -- miniId | nil
+			secretSeen = (minis.mini_the_last_whale or 0) > 0,
+			eligible = extras.eligible == true, -- paid random items allowed for this player (policy)
+			products = extras.products or {}, -- { [key] = { id, configured, price?, kind, ... } }
+		},
+		passes = passes, -- { strong, rich, sweep, space }
+		autoAllowed = passes.sweep, -- AUTO lift needs the `sweep` pass
+		trails = { owned = trailsOwned, equipped = profile.trails.equipped },
+		xpPerRep = station.gain, -- Strength one completed rep really gives (the owned bar, x2 with `strong`)
+		saved = extras.saved == true, -- the profile is backed by the data store
+		saveMode = extras.saveMode or "session", -- "datastore" | "session"
+		bait = Profile.baitInfo(profile), -- { index, id, name, luck }
+		baitsOwned = baitsOwned, -- { [index] = true }
+		nextBait = nextBait, -- { index, name, price (digit string), luck } | nil
+		level = levelInfo, -- slam bar (cosmetic, by Strength): { index, name, impact, at, nextAt | nil, progress, nextName | nil, toNext | nil, count }
+		slam = Profile.slamInfo(strength), -- the same bar in the kit's words: { tier, name, at, nextAt | nil } (Strength.slam)
+		gym = Profile.gymInfo(profile), -- { barId, barName, level, xp, needed, strengthGain, xpGain, next = { id, name, price, strength, xp } | nil }
+		station = station, -- the PURCHASED pull-up bar: { level = barId, tier = barId, name, xp (XP per rep), gain (Strength per rep) }
+		nextStation = nextStation, -- the next bar to buy: { level, tier, name, price (digit string), strength, xp } | nil when bar 15 is owned
+		rig = Profile.stationInfo(profile), -- old name of `station` (same fields, its own table)
+		nextRig = nextRig, -- old name of `nextStation`
+		zone = zoneRecord(zoneIndex), -- the zone the next lift fishes: { index, id, name, depth }
+		zonesUnlocked = unlocked, -- zones 1..zonesUnlocked can be fished
+		zoneChoice = zoneChoice, -- index of the earlier zone the player picked, nil = deepest
+		nextZone = Profile.nextZone(profile), -- { index, id, name, depth, strength, reps } | nil
+		capacity = #profile.slots,
+		slots = slots,
+		log = log,
+		firstDockDone = profile.firstDockDone,
+		state = extras.state or "Idle",
+		pending = extras.pending,
+		quickUnlocked = profile.firstDockDone,
+		repsToGate = Profile.repsToLevel(profile), -- exact reps on the owned bar to the next SLAM bar | nil
+		gate = gateInfo, -- next slam level: { name (slam bar), depth (= at x 2), level, at } | nil
+		studio = extras.studio == true,
+	}
+end
+
+return Profile
